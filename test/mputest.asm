@@ -11,7 +11,9 @@
 ; mpuloop.py answers with the MIDI IN data for test nn and logs all that
 ; comes out of MIDI OUT (MIDI THRU, MIDI START/STOP, clocks).
 ;
-;   MPUTEST > RESULT.TXT
+;   MPUTEST > RESULT.TXT       MPU at E0D0h
+;   MPUTEST P=C4 > RESULT.TXT  MPU at C4D0h
+;   MPUTEST S                  look for an MPU at C0D0h-FCD0h (reads only)
 ;
 ; Delays use port 5Fh (about 0.6 us per write) and are only approximate;
 ; the timing bytes the MPU sends tell the real clock counts.
@@ -21,8 +23,7 @@
 	cpu	8086
 	org	100h
 
-DATAP	equ	0E0D0h
-STATP	equ	0E0D2h		; read: status, write: command
+; ports: data at xxD0h, status / command at xxD2h; xx is E0h unless P=xx
 DSR	equ	80h		; 0 = data to read
 DRR	equ	40h		; 0 = ready for a byte
 BUFMAX	equ	8000
@@ -59,7 +60,33 @@ OP_TEST	equ	6		; TEST str   reset the MPU, clear, print title
 %endmacro
 
 start:
+	; command line: S = scan, P=xx = port xxD0h
+	mov	si,81h
+.arg:	lodsb
+	cmp	al,0Dh
+	je	.argend
+	and	al,0DFh
+	cmp	al,'S'
+	je	scan
+	cmp	al,'P'
+	jne	.arg
+	lodsb
+	cmp	al,'='
+	jne	.arg
+	call	gethex
+	mov	ah,al
+	call	gethex
+	mov	cl,4
+	shl	ah,cl
+	or	ah,al
+	mov	[datap+1],ah
+	mov	[statp+1],ah
+.argend:
 	mov	dx,msg_title
+	call	puts
+	mov	al,[datap+1]
+	call	puthex
+	mov	dx,msg_d0h
 	call	puts
 	; reset twice in case it is in UART mode
 	mov	al,0FFh
@@ -451,17 +478,56 @@ l_11	db	'  11h  :$'
 l_data	db	'  data :$'
 l_3f	db	'  3Fh  :$'
 
+; ---- scan: read the status port of each address, write nothing ----
+; An idle MPU reads with bit 6 (DRR) = 0 and bit 7 (DSR) = 1; nothing on
+; the bus usually reads FFh.
+scan:
+	mov	dx,msg_scan
+	call	puts
+	mov	bl,0C0h
+.s:	mov	al,bl
+	call	puthex
+	mov	dx,msg_d2h
+	call	puts
+	mov	dh,bl
+	mov	dl,0D2h
+	in	al,dx
+	push	ax
+	call	puthex
+	pop	ax
+	and	al,0C0h
+	cmp	al,80h
+	jne	.n
+	mov	dx,msg_maybe
+	call	puts
+.n:	mov	dx,msg_crlf
+	call	puts
+	add	bl,4
+	jnz	.s
+	jmp	exit
+
+; gethex: next char at SI as a hex digit -> AL (0-15)
+gethex:
+	lodsb
+	cmp	al,'9'
+	jbe	.d
+	and	al,0DFh
+	sub	al,7
+.d:	sub	al,'0'
+	and	al,0Fh
+	ret
+
 ; ---- MPU access ----
 
 ; poll: if the MPU has a byte, read it into the buffer
 poll:
 	push	ax
 	push	dx
-	mov	dx,STATP
+	mov	dx,[statp]
 	in	al,dx
 	test	al,DSR
 	jnz	.no
-	mov	dx,DATAP
+	mov	dx,[datap]
 	in	al,dx
 	push	bx
 	mov	bx,[bufn]
@@ -481,7 +547,7 @@ wrdy:
 	push	dx
 	mov	cx,0
 .w:	call	poll
-	mov	dx,STATP
+	mov	dx,[statp]
 	in	al,dx
 	test	al,DRR
 	jz	.go
@@ -496,7 +562,7 @@ wrdy:
 cmd:
 	call	wrdy
 	push	dx
-	mov	dx,STATP
+	mov	dx,[statp]
 	out	dx,al
 	pop	dx
 	ret
@@ -505,7 +571,7 @@ cmd:
 dat:
 	call	wrdy
 	push	dx
-	mov	dx,DATAP
+	mov	dx,[datap]
 	out	dx,al
 	pop	dx
 	ret
@@ -588,10 +654,16 @@ puthex:	push	ax
 .p:	mov	dl,al
 	jmp	putc
 
-msg_title db	'MPUTEST 2 - MPU-401 MIDI IN / recording test, MPU at E0D0h',13,10,'$'
+msg_title db	'MPUTEST 3 - MPU-401 MIDI IN / recording test, MPU at $'
+msg_d0h	db	'D0h',13,10,'$'
+msg_d2h	db	'D2h: $'
+msg_scan db	'Status port of each address (MPU idle: 8xh-Bxh, bit 6 = 0)',13,10,'$'
+msg_maybe db	'  <- maybe an MPU$'
 msg_nompu db	'No answer from the MPU.',13,10,'$'
 msg_cont db	13,10,'        $'
 msg_crlf db	13,10,'$'
 
+datap	dw	0E0D0h
+statp	dw	0E0D2h
 bufn	dw	0
 buf:
