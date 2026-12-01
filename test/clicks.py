@@ -11,8 +11,9 @@ midi: connect the MPU's MIDI OUT (or the sound module's MIDI THRU) to this
 PC's MIDI IN, run this, then MPUTEST M. Stop with Ctrl-C after the last
 click. Times come from this PC's clock, as the bytes arrive.
 
-wav: the loudest channel of the file is used. A click is where the level
-rises past a fifth of the loudest click after at least 0.2 s of quiet.
+wav: the loudest channel of the file is used (or -c N). A click is where
+the 1 ms peak level rises past a tenth of the loudest one, at least 0.3 s
+after the last click.
 """
 import os, select, signal, sys, time
 
@@ -78,30 +79,33 @@ def midi(dev):
 def wav(path):
     import numpy as np
     from scipy.io import wavfile
-    rate, d = wavfile.read(path)
+    rate, d = wavfile.read(path, mmap=True)
     if d.ndim == 1:
         d = d[:, None]
-    d = d.astype(np.float64)
-    ch = int(np.argmax((d ** 2).sum(axis=0)))
-    x = np.abs(d[:, ch])
-    # envelope: 1 ms peak
+    ch = CHANNEL if CHANNEL is not None else int(np.argmax(np.abs(d).max(axis=0)))
+    x = np.abs(d[:, ch].astype(np.float64))
+    # envelope: 1 ms peak; a click is a rising edge past the threshold
     w = max(1, rate // 1000)
     env = x[: len(x) // w * w].reshape(-1, w).max(axis=1)
-    thr = env.max() / 5
-    quiet = int(0.2 * 1000)
+    thr = env.max() / 10
     times = []
-    last = -quiet
+    prev = False
     for i, v in enumerate(env):
-        if v >= thr and i - last >= quiet:
-            # refine to the first sample over the threshold in this 1 ms
+        up = v >= thr
+        if up and not prev and (not times or i * w / rate - times[-1] >= 0.3):
             seg = x[i * w:(i + 1) * w]
             j = int(np.argmax(seg >= thr))
             times.append((i * w + j) / rate)
-        if v >= thr / 4:
-            last = i
+        prev = up
     print("%s: %d Hz, channel %d of %d used" % (path, rate, ch, d.shape[1]))
     report(times)
 
+
+CHANNEL = None
+if "-c" in sys.argv:
+    k = sys.argv.index("-c")
+    CHANNEL = int(sys.argv[k + 1])
+    del sys.argv[k:k + 2]
 
 if __name__ == "__main__":
     if len(sys.argv) >= 2 and sys.argv[1] == "midi":
