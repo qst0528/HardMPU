@@ -1,0 +1,597 @@
+; MPUTEST.COM - MPU-401 MIDI IN / recording behaviour test for PC-98
+; (MPU-PC98 at E0D0h/E0D2h, or HardMPU)
+;
+; Runs a list of tests. Each test resets the MPU, sends commands, and
+; prints every byte the MPU sends to the host, in order, so a real
+; MPU-PC98 and HardMPU can be compared.
+;
+; For tests that need MIDI IN, connect the MPU's MIDI OUT and MIDI IN to
+; a PC running mpuloop.py (two cables, crossed). At the start of each
+; test MPUTEST sends a marker F0 7D 01 nn F7 to MIDI OUT with $DF;
+; mpuloop.py answers with the MIDI IN data for test nn and logs all that
+; comes out of MIDI OUT (MIDI THRU, MIDI START/STOP, clocks).
+;
+;   MPUTEST > RESULT.TXT
+;
+; Delays use port 5Fh (about 0.6 us per write) and are only approximate;
+; the timing bytes the MPU sends tell the real clock counts.
+;
+; Build: nasm -f bin -o MPUTEST.COM mputest.asm
+
+	cpu	8086
+	org	100h
+
+DATAP	equ	0E0D0h
+STATP	equ	0E0D2h		; read: status, write: command
+DSR	equ	80h		; 0 = data to read
+DRR	equ	40h		; 0 = ready for a byte
+BUFMAX	equ	8000
+
+; test script opcodes
+OP_END	equ	0
+OP_CMD	equ	1		; CMD x      send command
+OP_DAT	equ	2		; DAT x      send data byte
+OP_WAIT	equ	3		; WAIT ms    wait, reading data
+OP_MARK	equ	4		; MARK n     $DF F0 7D 01 n F7 (tells mpuloop.py the test)
+OP_SHOW	equ	5		; SHOW str   print label and bytes read, clear
+OP_TEST	equ	6		; TEST str   reset the MPU, clear, print title
+
+%macro CMD 1
+	db	OP_CMD,%1
+%endmacro
+%macro DAT 1
+	db	OP_DAT,%1
+%endmacro
+%macro WAIT 1
+	db	OP_WAIT
+	dw	%1
+%endmacro
+%macro MARK 1
+	db	OP_MARK,%1
+%endmacro
+%macro SHOW 1
+	db	OP_SHOW
+	dw	%1
+%endmacro
+%macro TEST 1
+	db	OP_TEST
+	dw	%1
+%endmacro
+
+start:
+	mov	dx,msg_title
+	call	puts
+	; reset twice in case it is in UART mode
+	mov	al,0FFh
+	call	cmd
+	mov	cx,50
+	call	waitms
+	call	clearbuf
+	mov	al,0FFh
+	call	cmd
+	mov	cx,100
+	call	waitms
+	cmp	word [bufn],0
+	jne	.ok
+	mov	dx,msg_nompu
+	call	puts
+	jmp	exit
+.ok:	call	clearbuf
+
+	mov	si,script
+run:	lodsb
+	cmp	al,OP_END
+	je	.end
+	cmp	al,OP_CMD
+	jne	.n1
+	lodsb
+	call	cmd
+	jmp	run
+.n1:	cmp	al,OP_DAT
+	jne	.n2
+	lodsb
+	call	dat
+	jmp	run
+.n2:	cmp	al,OP_WAIT
+	jne	.n3
+	lodsw
+	mov	cx,ax
+	call	waitms
+	jmp	run
+.n3:	cmp	al,OP_MARK
+	jne	.n4
+	lodsb
+	mov	ah,al
+	mov	al,0DFh
+	call	cmd
+	mov	al,0F0h
+	call	dat
+	mov	al,7Dh
+	call	dat
+	mov	al,01h
+	call	dat
+	mov	al,ah
+	call	dat
+	mov	al,0F7h
+	call	dat
+	mov	cx,20
+	call	waitms
+	call	clearbuf		; drop the ACK of $DF
+	jmp	run
+.n4:	cmp	al,OP_SHOW
+	jne	.n5
+	lodsw
+	mov	dx,ax
+	push	si
+	call	show
+	pop	si
+	jmp	run
+.n5:	cmp	al,OP_TEST
+	jne	.end			; unknown opcode: stop
+	lodsw
+	push	ax
+	mov	al,0FFh
+	call	cmd
+	mov	cx,100
+	call	waitms
+	call	clearbuf
+	pop	dx
+	call	puts
+	mov	dx,msg_crlf
+	call	puts
+	jmp	run
+.end:
+	mov	al,0FFh
+	call	cmd
+	mov	cx,100
+	call	waitms
+exit:
+	mov	ax,4C00h
+	int	21h
+
+; ---- test script ----
+; MIDI IN data for each MARK is in mpuloop.py; it starts 200 ms after the mark.
+
+script:
+	TEST	t1
+	MARK	1
+	CMD	22h
+	WAIT	50
+	SHOW	l_22
+	WAIT	200
+	SHOW	l_wait
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t2
+	MARK	2
+	CMD	22h
+	WAIT	250
+	SHOW	l_22
+	CMD	0ABh
+	WAIT	50
+	SHOW	l_ab
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t3
+	MARK	3
+	CMD	22h
+	WAIT	3000
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t4
+	MARK	4
+	CMD	20h
+	WAIT	200
+	SHOW	l_20
+	CMD	02h
+	WAIT	200
+	SHOW	l_02
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t5
+	MARK	5
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t10			; notes, running status, FE and F8 from MIDI IN
+	MARK	10
+	CMD	22h
+	WAIT	1500
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t11			; bender, control, after touch: default ($86)
+	MARK	11
+	CMD	22h
+	WAIT	1500
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t12			; same with $87
+	CMD	87h
+	MARK	12
+	CMD	22h
+	WAIT	1500
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t13			; acceptable channels: ch 1 only
+	CMD	0EEh
+	DAT	01h
+	CMD	0EFh
+	DAT	00h
+	MARK	13
+	CMD	22h
+	WAIT	1500
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t14			; $88 thru off, ch 1 only acceptable
+	CMD	0EEh
+	DAT	01h
+	CMD	0EFh
+	DAT	00h
+	CMD	88h
+	MARK	14
+	CMD	22h
+	WAIT	1500
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t15			; $33 $88 all thru off
+	CMD	0EEh
+	DAT	01h
+	CMD	0EFh
+	DAT	00h
+	CMD	33h
+	CMD	88h
+	MARK	15
+	CMD	22h
+	WAIT	1500
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t16			; ALL NOTES OFF from MIDI IN
+	MARK	16
+	CMD	22h
+	WAIT	1500
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t17			; MODE messages, default
+	MARK	17
+	CMD	22h
+	WAIT	1500
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t18			; MODE messages with $35
+	CMD	35h
+	MARK	18
+	CMD	22h
+	WAIT	1500
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t19			; EXCLUSIVE, default
+	MARK	19
+	CMD	22h
+	WAIT	1500
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t20			; EXCLUSIVE with $97, ended by F7 and by a status
+	CMD	97h
+	MARK	20
+	CMD	22h
+	WAIT	1500
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t21			; EXCLUSIVE THRU $37
+	CMD	37h
+	MARK	21
+	CMD	22h
+	WAIT	1500
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t22			; DATA IN STOP $8B
+	CMD	8Bh
+	MARK	22
+	WAIT	1500
+	SHOW	l_data
+
+	TEST	t23			; DATA IN STOP $8B with $34
+	CMD	34h
+	CMD	8Bh
+	MARK	23
+	WAIT	1500
+	SHOW	l_data
+
+	TEST	t24			; $20 stand-by, FA / FC from MIDI IN
+	MARK	24
+	CMD	20h
+	WAIT	1500
+	SHOW	l_20w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t25			; same with $39 REAL TIME TO HOST
+	CMD	39h
+	MARK	25
+	CMD	20h
+	WAIT	1500
+	SHOW	l_20w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t26			; PROGRAM CHANGE TABLE: changes before $22
+	MARK	26
+	WAIT	800
+	SHOW	l_wait
+	CMD	22h
+	WAIT	300
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t27			; same, ch 1 only acceptable
+	CMD	0EEh
+	DAT	01h
+	CMD	0EFh
+	DAT	00h
+	MARK	27
+	WAIT	800
+	SHOW	l_wait
+	CMD	22h
+	WAIT	300
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t28			; COMMON with $38, while recording
+	CMD	38h
+	MARK	28
+	CMD	22h
+	WAIT	1500
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t29			; CLOCK TO HOST $95 while stopped
+	CMD	95h
+	MARK	29
+	WAIT	1000
+	SHOW	l_wait
+
+	TEST	t30			; UART mode
+	CMD	3Fh
+	WAIT	50
+	SHOW	l_3f
+	MARK	30
+	WAIT	1500
+	SHOW	l_data
+
+	db	OP_END
+
+t1	db	'T1 22h start record, 11h stop record$'
+t2	db	'T2 ABh request record counter$'
+t3	db	'T3 record 3 s, nothing on MIDI IN$'
+t4	db	'T4 20h stand-by, then 02h MIDI START$'
+t5	db	'T5 11h while not recording$'
+t10	db	'T10 notes, running status, FE and F8 on MIDI IN$'
+t11	db	'T11 bender, controls, after touch (default 86h)$'
+t12	db	'T12 same with 87h bender on$'
+t13	db	'T13 acceptable channels: ch 1 only$'
+t14	db	'T14 88h thru off, ch 1 only$'
+t15	db	'T15 33h 88h all thru off$'
+t16	db	'T16 ALL NOTES OFF from MIDI IN$'
+t17	db	'T17 MODE messages (default)$'
+t18	db	'T18 MODE messages with 35h$'
+t19	db	'T19 EXCLUSIVE (default)$'
+t20	db	'T20 EXCLUSIVE with 97h$'
+t21	db	'T21 EXCLUSIVE THRU 37h$'
+t22	db	'T22 DATA IN STOP 8Bh$'
+t23	db	'T23 DATA IN STOP 8Bh with 34h$'
+t24	db	'T24 20h stand-by, FA/FC from MIDI IN$'
+t25	db	'T25 same with 39h$'
+t26	db	'T26 PROGRAM CHANGE before 22h$'
+t27	db	'T27 same, ch 1 only$'
+t28	db	'T28 COMMON with 38h$'
+t29	db	'T29 95h clock to host while stopped$'
+t30	db	'T30 UART mode$'
+l_22	db	'  22h  :$'
+l_22w	db	'  22h..:$'
+l_20	db	'  20h  :$'
+l_20w	db	'  20h..:$'
+l_02	db	'  02h  :$'
+l_wait	db	'  wait :$'
+l_ab	db	'  ABh  :$'
+l_11	db	'  11h  :$'
+l_data	db	'  data :$'
+l_3f	db	'  3Fh  :$'
+
+; ---- MPU access ----
+
+; poll: if the MPU has a byte, read it into the buffer
+poll:
+	push	ax
+	push	dx
+	mov	dx,STATP
+	in	al,dx
+	test	al,DSR
+	jnz	.no
+	mov	dx,DATAP
+	in	al,dx
+	push	bx
+	mov	bx,[bufn]
+	cmp	bx,BUFMAX
+	jae	.full
+	mov	[buf+bx],al
+	inc	word [bufn]
+.full:	pop	bx
+.no:	pop	dx
+	pop	ax
+	ret
+
+; wrdy: wait until the MPU takes a byte, reading data meanwhile
+wrdy:
+	push	ax
+	push	cx
+	push	dx
+	mov	cx,0
+.w:	call	poll
+	mov	dx,STATP
+	in	al,dx
+	test	al,DRR
+	jz	.go
+	out	5Fh,al
+	loop	.w
+.go:	pop	dx
+	pop	cx
+	pop	ax
+	ret
+
+; cmd: send command AL
+cmd:
+	call	wrdy
+	push	dx
+	mov	dx,STATP
+	out	dx,al
+	pop	dx
+	ret
+
+; dat: send data byte AL
+dat:
+	call	wrdy
+	push	dx
+	mov	dx,DATAP
+	out	dx,al
+	pop	dx
+	ret
+
+; waitms: wait about CX ms, reading data
+waitms:
+	push	ax
+	push	cx
+	jcxz	.e
+.o:	push	cx
+	mov	cx,600
+.i:	call	poll
+	out	5Fh,al
+	loop	.i
+	pop	cx
+	loop	.o
+.e:	pop	cx
+	pop	ax
+	ret
+
+clearbuf:
+	mov	word [bufn],0
+	ret
+
+; show: print label DX and the bytes read so far, then clear
+show:
+	call	puts
+	mov	si,buf
+	mov	cx,[bufn]
+	jcxz	.nl
+	xor	bx,bx
+.b:	lodsb
+	push	ax
+	mov	dl,' '
+	call	putc
+	pop	ax
+	call	puthex
+	inc	bx
+	cmp	bx,24
+	jb	.c
+	xor	bx,bx
+	mov	dx,msg_cont
+	call	puts
+.c:	loop	.b
+.nl:	mov	dx,msg_crlf
+	call	puts
+	call	clearbuf
+	ret
+
+; ---- DOS output ----
+
+puts:	push	ax
+	mov	ah,9
+	int	21h
+	pop	ax
+	ret
+
+putc:	push	ax
+	mov	ah,2
+	int	21h
+	pop	ax
+	ret
+
+puthex:	push	ax
+	push	cx
+	mov	ah,al
+	mov	cl,4
+	shr	al,cl
+	call	.d
+	mov	al,ah
+	and	al,0Fh
+	call	.d
+	pop	cx
+	pop	ax
+	ret
+.d:	add	al,'0'
+	cmp	al,'9'
+	jbe	.p
+	add	al,7
+.p:	mov	dl,al
+	jmp	putc
+
+msg_title db	'MPUTEST 2 - MPU-401 MIDI IN / recording test, MPU at E0D0h',13,10,'$'
+msg_nompu db	'No answer from the MPU.',13,10,'$'
+msg_cont db	13,10,'        $'
+msg_crlf db	13,10,'$'
+
+bufn	dw	0
+buf:
