@@ -12,7 +12,8 @@ the marker) and logs everything that comes from the MPU's MIDI OUT.
     python3 mpuloop.py --loopback [/dev/snd/midiCxDy]
 
 Stop with Ctrl-C after MPUTEST ends. Every 2 s it shows how many bytes
-came in from the MPU, so a missing cable shows at once.
+came in from the MPU (and how many of them were not F8) and how many test
+markers were seen, so a missing cable shows at once.
 
 --loopback checks the MIDI interface alone: connect its MIDI OUT to its
 own MIDI IN with one cable.
@@ -125,7 +126,7 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGHUP, stop)
 
-    rx = tx = 0
+    rx = tx = nonf8 = markers = 0
     last_status = 0
     print("listening on", DEV, "log", LOG)
     log.write("start %s\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
@@ -135,7 +136,8 @@ def main():
             t = now_ms()
             if t - last_status >= 2000:
                 last_status = t
-                sys.stderr.write("\r%7.1f s  from MPU %d bytes, to MPU %d bytes " % (t / 1000, rx, tx))
+                sys.stderr.write("\r%7.1f s  from MPU %d bytes (%d not F8), markers %d, to MPU %d bytes "
+                                 % (t / 1000, rx, nonf8, markers, tx))
                 sys.stderr.flush()
             # send due MIDI IN data
             due = [p for p in pending if p[0] <= t]
@@ -154,19 +156,32 @@ def main():
                 if (line or f8) and now_ms() - line_t > 30:
                     flush()
                 continue
+            # F8 comes every 25 ms or so and never leaves a 30 ms gap, so
+            # also write the line out once it is 500 ms old
+            if line_t is not None and now_ms() - line_t > 500 and sysex is None:
+                flush()
             data = os.read(fd, 256)
             rx += len(data)
+            nonf8 += sum(1 for b in data if b != 0xF8)
             for b in data:
                 if b == 0xF8:
                     f8 += 1
                     if line_t is None:
                         line_t = now_ms()
                     continue
+                if sysex is not None and 0x80 <= b < 0xF8 and b != 0xF7:
+                    # a status byte ends an unfinished EXCLUSIVE (also a
+                    # stray F0 at power on), so the next marker is not lost
+                    if line_t is None:
+                        line_t = now_ms()
+                    line.extend(sysex)
+                    sysex = None
                 if sysex is not None:
                     sysex.append(b)
                     if b == 0xF7:
                         if len(sysex) == 5 and sysex[1:3] == [0x7D, 0x01]:
                             n = sysex[3]
+                            markers += 1
                             flush()
                             msg = "--- test %d (marker) ---" % n
                             print("\n" + msg)

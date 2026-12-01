@@ -166,8 +166,7 @@ void MIDI_RawOutByte(Bit8u data) {
 
 	/* Test for a realtime MIDI message */
 	if (data>=0xf8) {
-		midi.rt_buf[0]=data;
-		PlayMsg(midi.rt_buf,1);
+		PlayMsg(&data,1);	/* HardMPU: not rt_buf, the timer interrupt sends F8h */
 		return;
 	}        
 	if (data&0x80) {
@@ -234,6 +233,10 @@ void send_midi_byte() {
 	Bit8u data = midi_out_buff.buffer[midi_out_buff.tail];
 	midi_out_buff.tail = (unsigned int)(midi_out_buff.tail + 1) % RAWBUF;	// increment tail, wrap to 0 if we're at the end
 
+	if (data>=0xf8) {	/* HardMPU: real time (F8h) goes out inside EXCLUSIVE too */
+		output_to_uart(data);
+		return;
+	}
 	if (midi.sysex.status==0xf0) {
 		if (!(data&0x80)) {
 			if (midi.sysex.used==SYSEX_SIZE) {
