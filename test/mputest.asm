@@ -14,8 +14,10 @@
 ;   MPUTEST > RESULT.TXT       MPU at E0D0h
 ;   MPUTEST P=C4 > RESULT.TXT  MPU at C4D0h
 ;   MPUTEST S                  look for an MPU at C0D0h-FCD0h (reads only)
-;   MPUTEST F > RESULT.TXT     FULL TEST: also T31-T47 (switches and
+;   MPUTEST F > RESULT.TXT     FULL TEST: also T31-T48 (switches and
 ;                              cases the first run left out)
+;   MPUTEST X > RESULT.TXT     only T48: 200 EXCLUSIVEs to MIDI OUT, to see
+;                              whether an F8 inside one loses it
 ;
 ; Delays use port 5Fh (about 0.6 us per write) and are only approximate;
 ; the timing bytes the MPU sends tell the real clock counts.
@@ -40,6 +42,7 @@ OP_SHOW	equ	5		; SHOW str   print label and bytes read, clear
 OP_TEST	equ	6		; TEST str   reset the MPU, clear, print title
 OP_FULL	equ	7		; FULL       stop here unless F (FULL TEST) was given
 OP_SLEEP equ	8		; SLEEP ms   wait without reading (the MPU's buffer fills)
+OP_XFLOOD equ	9		; XFLOOD     200 x $DF F0 7D 02 nn mm F7, 2 ms apart
 
 %macro CMD 1
 	db	OP_CMD,%1
@@ -69,6 +72,9 @@ OP_SLEEP equ	8		; SLEEP ms   wait without reading (the MPU's buffer fills)
 	db	OP_SLEEP
 	dw	%1
 %endmacro
+%macro XFLOOD 0
+	db	OP_XFLOOD
+%endmacro
 
 start:
 	; command line: S = scan, P=xx = port xxD0h, F = FULL TEST
@@ -83,7 +89,11 @@ start:
 	jne	.notf
 	mov	byte [full],1
 	jmp	.arg
-.notf:	cmp	al,'P'
+.notf:	cmp	al,'X'
+	jne	.notx
+	mov	byte [xonly],1
+	jmp	.arg
+.notx:	cmp	al,'P'
 	jne	.arg
 	lodsb
 	cmp	al,'='
@@ -126,6 +136,9 @@ start:
 .ok:	call	clearbuf
 
 	mov	si,script
+	cmp	byte [xonly],0
+	je	run
+	mov	si,script_x
 run:	lodsb
 	cmp	al,OP_END
 	je	.end
@@ -193,10 +206,14 @@ run:	lodsb
 	je	.end
 	jmp	run
 .n7:	cmp	al,OP_SLEEP
-	jne	.end			; unknown opcode: stop
+	jne	.n8
 	lodsw
 	mov	cx,ax
 	call	sleepms
+	jmp	run
+.n8:	cmp	al,OP_XFLOOD
+	jne	.end			; unknown opcode: stop
+	call	xflood
 	jmp	run
 .end:
 	mov	al,0FFh
@@ -651,6 +668,23 @@ script:
 	WAIT	100
 	SHOW	l_11
 
+	TEST	t48			; 200 EXCLUSIVEs to MIDI OUT while F8 runs
+	MARK	48
+	XFLOOD
+	WAIT	500
+	SHOW	l_data
+	MARK	49			; tells mpuloop.py that test 48 is over
+
+	db	OP_END
+
+script_x:
+
+	TEST	t48			; 200 EXCLUSIVEs to MIDI OUT while F8 runs
+	MARK	48
+	XFLOOD
+	WAIT	500
+	SHOW	l_data
+	MARK	49			; tells mpuloop.py that test 48 is over
 	db	OP_END
 
 t1	db	'T1 22h start record, 11h stop record$'
@@ -696,6 +730,7 @@ t44	db	'T44 timebase 192 (C8h) while recording$'
 t45	db	'T45 2Ah record while playing, no tracks$'
 t46	db	'T46 host not reading, MIDI IN fills the buffer$'
 t47	db	'T47 40 notes held, then ALL NOTES OFF$'
+t48	db	'T48 200 EXCLUSIVEs to MIDI OUT (see mpuloop.py)$'
 l_22	db	'  22h  :$'
 l_22w	db	'  22h..:$'
 l_20	db	'  20h  :$'
@@ -827,6 +862,38 @@ waitms:
 	pop	ax
 	ret
 
+; xflood: send 200 EXCLUSIVEs F0 7D 02 nn mm F7 (nn mm = number, low 7
+; bits first) with $DF, about 2 ms apart, reading data meanwhile
+xflood:
+	push	bx
+	push	cx
+	xor	bx,bx
+.x:	mov	al,0DFh
+	call	cmd
+	mov	al,0F0h
+	call	dat
+	mov	al,7Dh
+	call	dat
+	mov	al,02h
+	call	dat
+	mov	al,bl
+	and	al,7Fh
+	call	dat
+	mov	ax,bx
+	mov	cl,7
+	shr	ax,cl
+	call	dat
+	mov	al,0F7h
+	call	dat
+	mov	cx,2
+	call	waitms
+	inc	bx
+	cmp	bx,200
+	jb	.x
+	pop	cx
+	pop	bx
+	ret
+
 ; sleepms: wait about CX ms without reading the MPU
 sleepms:
 	push	ax
@@ -950,8 +1017,9 @@ msg_maybe db	'  <- maybe an MPU$'
 msg_nompu db	'No answer from the MPU.',13,10,'$'
 msg_cont db	13,10,'        $'
 msg_crlf db	13,10,'$'
-msg_full db	'FULL TEST (T1-T47)',13,10,'$'
+msg_full db	'FULL TEST (T1-T48)',13,10,'$'
 full	db	0
+xonly	db	0
 
 datap	dw	0E0D0h
 statp	dw	0E0D2h

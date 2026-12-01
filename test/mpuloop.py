@@ -17,11 +17,24 @@ markers were seen, so a missing cable shows at once.
 
 --loopback checks the MIDI interface alone: connect its MIDI OUT to its
 own MIDI IN with one cable.
+
+    python3 mpuloop.py --sysexf8 [/dev/snd/midiCxDy]
+
+--sysexf8 (same one cable) checks whether the MIDI interface keeps an
+EXCLUSIVE that has a MIDI CLOCK (F8) inside it. It sends 240 messages
+F0 7D 02 nn mm F7, five in six with an F8 at one place inside, and counts
+what comes back for each place.
+
+In the normal mode, test 48 (MPUTEST X) is the same check through the
+MPU: MPUTEST sends 200 messages F0 7D 02 nn F7 with $DF, and at the end
+this script prints how many came back whole, with an F8 inside, broken
+or not at all.
 """
 import os, select, signal, sys, time
 
 LOOPBACK = "--loopback" in sys.argv
-sys.argv = [a for a in sys.argv if a != "--loopback"]
+SYSEXF8 = "--sysexf8" in sys.argv
+sys.argv = [a for a in sys.argv if a not in ("--loopback", "--sysexf8")]
 
 DEV = sys.argv[1] if len(sys.argv) > 1 else "/dev/snd/midiC4D0"
 LOG = sys.argv[2] if len(sys.argv) > 2 else "mpuloop.log"
@@ -115,9 +128,84 @@ def loopback():
     print("OK" if got == pattern else "NG")
 
 
+def drain(fd, sec):
+    got = b""
+    t = time.monotonic()
+    while time.monotonic() - t < sec:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            got += os.read(fd, 4096)
+    return got
+
+
+def sysex_scan(data):
+    """EXCLUSIVEs in a byte stream: list of (payload without F8, F8 count
+    inside, broken). An EXCLUSIVE cut by another status byte is broken."""
+    out = []
+    cur = None
+    f8 = 0
+    for b in data:
+        if cur is not None:
+            if b == 0xF8:
+                f8 += 1
+            elif b >= 0xF8:
+                pass
+            elif b == 0xF7:
+                out.append((bytes(cur), f8, False))
+                cur = None
+            elif b & 0x80:
+                out.append((bytes(cur), f8, True))
+                cur = [b] if b == 0xF0 else None
+                f8 = 0
+            else:
+                cur.append(b)
+        elif b == 0xF0:
+            cur = [b]
+            f8 = 0
+    if cur is not None:
+        out.append((bytes(cur), f8, True))
+    return out
+
+
+PLACES = ["none", "after F0", "after 7D", "after 02", "after nn", "before F7"]
+
+
+def sysexf8():
+    fd = os.open(DEV, os.O_RDWR | os.O_NONBLOCK)
+    drain(fd, 0.3)
+    sent = {}
+    for i in range(240):
+        msg = [0xF0, 0x7D, 0x02, i & 0x7F, i >> 7, 0xF7]
+        place = i % 6
+        if place:
+            msg.insert(place, 0xF8)
+        sent[bytes([0xF0, 0x7D, 0x02, i & 0x7F, i >> 7])] = place
+        os.write(fd, bytes(msg))
+        time.sleep(0.015)
+    got = drain(fd, 1.0)
+    found = {}
+    broken = 0
+    for payload, f8, bad in sysex_scan(got):
+        if bad:
+            broken += 1
+        elif payload in sent:
+            found[payload] = f8
+    print("sent 240 EXCLUSIVEs, got back %d bytes, %d broken" % (len(got), broken))
+    print("%-10s %5s %6s %10s %8s" % ("F8 place", "sent", "whole", "F8 inside", "lost"))
+    for place in range(6):
+        keys = [k for k, v in sent.items() if v == place]
+        whole = [k for k in keys if k in found]
+        inside = [k for k in whole if found[k]]
+        print("%-10s %5d %6d %10d %8d" % (PLACES[place], len(keys), len(whole),
+                                          len(inside), len(keys) - len(whole)))
+    os.close(fd)
+
+
 def main():
     if LOOPBACK:
         return loopback()
+    if SYSEXF8:
+        return sysexf8()
     fd = os.open(DEV, os.O_RDWR | os.O_NONBLOCK)
     log = open(LOG, "w")
     t0 = time.monotonic()
@@ -146,6 +234,27 @@ def main():
     signal.signal(signal.SIGHUP, stop)
 
     rx = tx = nonf8 = markers = 0
+    cur_test = None
+    t48raw = bytearray()        # every byte while test 48 runs, F8 too
+
+    def report48():
+        sent = {bytes([0xF0, 0x7D, 0x02, i & 0x7F, i >> 7]) for i in range(200)}
+        whole = inside = broken = 0
+        seen = set()
+        for payload, f8, bad in sysex_scan(t48raw):
+            if bad:
+                broken += 1
+            elif payload in sent:
+                seen.add(payload)
+                whole += 1
+                inside += 1 if f8 else 0
+        lost = sorted(p[3] | p[4] << 7 for p in sent - seen)
+        msg = ("--- test 48: of 200 EXCLUSIVEs, %d whole (%d with F8 inside), "
+               "%d broken, %d lost%s" % (whole, inside, broken, len(lost),
+               (": " + " ".join(map(str, lost))) if lost else ""))
+        print("\n" + msg)
+        log.write("%9.1f %s\n" % (now_ms(), msg))
+        log.flush()
     last_status = 0
     print("listening on", DEV, "log", LOG)
     log.write("start %s\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
@@ -183,6 +292,8 @@ def main():
             rx += len(data)
             nonf8 += sum(1 for b in data if b != 0xF8)
             for b in data:
+                if cur_test == 48:
+                    t48raw.append(b)
                 if b == 0xF8:
                     f8 += 1
                     if line_t is None:
@@ -201,6 +312,9 @@ def main():
                         if len(sysex) == 5 and sysex[1:3] == [0x7D, 0x01]:
                             n = sysex[3]
                             markers += 1
+                            if cur_test == 48:
+                                report48()
+                            cur_test = n
                             flush()
                             msg = "--- test %d (marker) ---" % n
                             print("\n" + msg)
@@ -223,6 +337,8 @@ def main():
     except KeyboardInterrupt:
         pass
     flush()
+    if cur_test == 48:
+        report48()
     log.write("end, from MPU %d bytes, to MPU %d bytes\n" % (rx, tx))
     log.close()
     print("\nfrom MPU %d bytes, to MPU %d bytes, log %s" % (rx, tx, LOG))
