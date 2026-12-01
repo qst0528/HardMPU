@@ -9,10 +9,18 @@ then sends the MIDI IN data for that test (STIM[nn], starting 200 ms after
 the marker) and logs everything that comes from the MPU's MIDI OUT.
 
     python3 mpuloop.py [/dev/snd/midiCxDy] [log file]
+    python3 mpuloop.py --loopback [/dev/snd/midiCxDy]
 
-Stop with Ctrl-C after MPUTEST ends.
+Stop with Ctrl-C after MPUTEST ends. Every 2 s it shows how many bytes
+came in from the MPU, so a missing cable shows at once.
+
+--loopback checks the MIDI interface alone: connect its MIDI OUT to its
+own MIDI IN with one cable.
 """
-import os, select, sys, time
+import os, select, signal, sys, time
+
+LOOPBACK = "--loopback" in sys.argv
+sys.argv = [a for a in sys.argv if a != "--loopback"]
 
 DEV = sys.argv[1] if len(sys.argv) > 1 else "/dev/snd/midiC4D0"
 LOG = sys.argv[2] if len(sys.argv) > 2 else "mpuloop.log"
@@ -66,7 +74,30 @@ STIM[25] = STIM[24]
 STIM[27] = STIM[26]
 
 
+def loopback():
+    fd = os.open(DEV, os.O_RDWR | os.O_NONBLOCK)
+    while True:     # drop anything already waiting
+        r, _, _ = select.select([fd], [], [], 0.1)
+        if not r:
+            break
+        os.read(fd, 256)
+    pattern = h("90 3C 40 80 3C 40 F0 7D 01 63 F7")
+    os.write(fd, pattern)
+    got = b""
+    t = time.monotonic()
+    while time.monotonic() - t < 1.0 and len(got) < len(pattern):
+        r, _, _ = select.select([fd], [], [], 0.1)
+        if r:
+            got += os.read(fd, 256)
+    got = bytes(b for b in got if b not in (0xF8, 0xFE))
+    print("sent", pattern.hex(" ").upper())
+    print("got ", got.hex(" ").upper() or "(nothing)")
+    print("OK" if got == pattern else "NG")
+
+
 def main():
+    if LOOPBACK:
+        return loopback()
     fd = os.open(DEV, os.O_RDWR | os.O_NONBLOCK)
     log = open(LOG, "w")
     t0 = time.monotonic()
@@ -89,15 +120,29 @@ def main():
             log.flush()
         line, line_t, f8 = [], None, 0
 
+    def stop(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+
+    rx = tx = 0
+    last_status = 0
     print("listening on", DEV, "log", LOG)
+    log.write("start %s\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
+    log.flush()
     try:
         while True:
             t = now_ms()
+            if t - last_status >= 2000:
+                last_status = t
+                sys.stderr.write("\r%7.1f s  from MPU %d bytes, to MPU %d bytes " % (t / 1000, rx, tx))
+                sys.stderr.flush()
             # send due MIDI IN data
             due = [p for p in pending if p[0] <= t]
             for p in due:
                 pending.remove(p)
                 os.write(fd, p[1])
+                tx += len(p[1])
                 flush()
                 log.write("%9.1f in  %s\n" % (t, p[1].hex(" ").upper()))
                 log.flush()
@@ -106,10 +151,12 @@ def main():
                 timeout = max(0, min(timeout, (min(p[0] for p in pending) - t) / 1000))
             r, _, _ = select.select([fd], [], [], timeout)
             if not r:
-                if line and now_ms() - line_t > 30:
+                if (line or f8) and now_ms() - line_t > 30:
                     flush()
                 continue
-            for b in os.read(fd, 256):
+            data = os.read(fd, 256)
+            rx += len(data)
+            for b in data:
                 if b == 0xF8:
                     f8 += 1
                     if line_t is None:
@@ -122,7 +169,7 @@ def main():
                             n = sysex[3]
                             flush()
                             msg = "--- test %d (marker) ---" % n
-                            print(msg)
+                            print("\n" + msg)
                             log.write("%9.1f %s\n" % (now_ms(), msg))
                             base = now_ms() + START_MS
                             for ms, data in STIM.get(n, []):
@@ -142,7 +189,9 @@ def main():
     except KeyboardInterrupt:
         pass
     flush()
+    log.write("end, from MPU %d bytes, to MPU %d bytes\n" % (rx, tx))
     log.close()
+    print("\nfrom MPU %d bytes, to MPU %d bytes, log %s" % (rx, tx, LOG))
     os.close(fd)
 
 
