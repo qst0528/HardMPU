@@ -76,20 +76,19 @@ STIM[27] = STIM[26]
 
 def loopback():
     fd = os.open(DEV, os.O_RDWR | os.O_NONBLOCK)
-    while True:     # drop anything already waiting
-        r, _, _ = select.select([fd], [], [], 0.1)
-        if not r:
-            break
-        os.read(fd, 256)
+    t = time.monotonic()
+    while time.monotonic() - t < 0.3:   # drop anything already waiting
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            os.read(fd, 256)
     pattern = h("90 3C 40 80 3C 40 F0 7D 01 63 F7")
     os.write(fd, pattern)
     got = b""
     t = time.monotonic()
     while time.monotonic() - t < 1.0 and len(got) < len(pattern):
         r, _, _ = select.select([fd], [], [], 0.1)
-        if r:
-            got += os.read(fd, 256)
-    got = bytes(b for b in got if b not in (0xF8, 0xFE))
+        if r:   # MIDI clocks and active sensing don't count
+            got += bytes(b for b in os.read(fd, 256) if b not in (0xF8, 0xFE))
     print("sent", pattern.hex(" ").upper())
     print("got ", got.hex(" ").upper() or "(nothing)")
     print("OK" if got == pattern else "NG")
