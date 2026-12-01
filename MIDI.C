@@ -47,7 +47,7 @@ typedef int Bits;
 /* RAWBUF: This is the buffer for outgoing MIDI data. The larger the buffer,
 	the less likely it is to overrun when SysEx delay is enabled and large SysEx
 	transfers are occurring. */
-#define RAWBUF  14336
+#define RAWBUF  13312	/* HardMPU: was 14336, 1 KB went to the MPU queue and MIDI IN table */
 
 typedef struct ring_buffer {
 	unsigned char buffer[RAWBUF];

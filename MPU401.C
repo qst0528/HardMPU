@@ -67,7 +67,7 @@ static void RecStart(void);
 
 #define MPU401_VERSION  0x15
 #define MPU401_REVISION 0x01
-#define MPU401_QUEUE 64 /* HardMPU: Was 32, room for MIDI IN in UART mode */
+#define MPU401_QUEUE 512 /* HardMPU: Was 32. A real MPU-PC98 keeps over 300 bytes of MIDI IN while the host does not read */
 #define MPU401_TIMECONSTANT 60000 /* HardMPU: exact with a 4 kHz timer (SoftMPU used 58000) */
 #define MPU401_RESETBUSY 27*(RTCFREQ/1000) /* SOFTMPU */
 
@@ -92,7 +92,6 @@ typedef enum MpuRecState MpuRecState;
 #define MSG_MPU_SYSTEM			0xff	/* HardMPU: MIDI system message follows */
 #define MSG_MPU_MEASURE_END		0xf9	/* HardMPU: MPU MARK, after a timing byte */
 #define REC_OVERFLOW			240		/* HardMPU: record counter limit */
-#define MIDI_IN_NOTES			32		/* HardMPU: notes held on MIDI IN we remember */
 
 /* HardMPU: MPU config bits */
 #define CONFIG_SYSEXDELAY		(mpu.config & 0x80)
@@ -105,7 +104,7 @@ static struct {
         Bit8u config;
         MpuMode mode;
 	Bit8u queue[MPU401_QUEUE];
-	Bit8u queue_pos,queue_used;
+	Bit16u queue_pos,queue_used;	/* HardMPU: 16 bits for the larger queue */
 	struct track {
 		Bits counter;
 		Bit8u value[8],sys_val;
@@ -162,7 +161,7 @@ static struct {
 		bool excl_to_host;		/* $96/$97 */
 		Bit8u prog[16];			/* PROGRAM CHANGE TABLE, 0xff = none */
 		Bit8u host_status;		/* running status of data sent to the host, 0 = none */
-		Bit8u notes[MIDI_IN_NOTES][2];	/* MIDI IN TABLE: channel, key; key 0xff = free */
+		Bit8u notes[16][16];	/* MIDI IN TABLE: one bit per channel and key */
 	} rec;
 	struct {					/* MIDI IN message being assembled */
 		Bit8u status;			/* running status, 0 = none */
@@ -172,41 +171,53 @@ static struct {
 	} in;
 } mpu;
 
-Bit8u QueueUsed() {
-	return mpu.queue_used;
+/* HardMPU: The timer interrupt also adds to the queue (record clock, FD),
+   and the 16-bit counters are not read or written in one go, so the queue
+   is used with interrupts off. */
+Bitu QueueUsed() {
+	Bitu n;
+	Bit8u sreg=SREG;
+	cli();
+	n=mpu.queue_used;
+	SREG=sreg;
+	return n;
 }
 
-static Bit8u QueuePut(Bit8u data) {	/* HardMPU: returns the slot, 0xff if full */
+/* HardMPU: raw = MIDI IN data (record data, UART mode data). It does not
+   hold up the play counters like an MPU request does, and MPU401_ReadData
+   passes it to the host without acting on it. */
+static void QueuePut(Bit8u data, bool raw) {
+	Bit16u pos;
+	Bit8u sreg=SREG;
+	cli();
 	if (mpu.queue_used<MPU401_QUEUE) {
-		Bit8u pos=mpu.queue_used+mpu.queue_pos;
 		if (mpu.queue_pos>=MPU401_QUEUE) mpu.queue_pos-=MPU401_QUEUE;
+		pos=mpu.queue_used+mpu.queue_pos;
 		if (pos>=MPU401_QUEUE) pos-=MPU401_QUEUE;
 		mpu.queue_used++;
 		mpu.queue[pos]=data;
-		return pos;
+		if (raw) mpu.queue_raw[pos>>3]|=(1<<(pos&7));
+		else mpu.queue_raw[pos>>3]&=~(1<<(pos&7));
 	} /*else LOG(LOG_MISC,LOG_NORMAL)("MPU401:Data queue full");*/ /* SOFTMPU */
-	return 0xff;
+	SREG=sreg;
 }
 
 static void QueueByte(Bit8u data) {
-	Bit8u pos;
 	if (mpu.state.block_ack) {mpu.state.block_ack=false;return;}
-	if (mpu.queue_used==0 && mpu.intelligent) mpu.state.irq_pending=true;
-	pos=QueuePut(data);
-	if (pos!=0xff) mpu.queue_raw[pos>>3]&=~(1<<(pos&7));
+	if (QueueUsed()==0 && mpu.intelligent) mpu.state.irq_pending=true;
+	QueuePut(data,false);
 }
 
-/* HardMPU: Queue a byte of MIDI IN data (record data, UART mode data).
-   It does not hold up the play counters like an MPU request does, and
-   MPU401_ReadData passes it to the host without acting on it. */
 static void QueueRaw(Bit8u data) {
-	Bit8u pos=QueuePut(data);
-	if (pos!=0xff) mpu.queue_raw[pos>>3]|=(1<<(pos&7));
+	QueuePut(data,true);
 }
 
 static void ClrQueue(void) {
+	Bit8u sreg=SREG;
+	cli();
 	mpu.queue_used=0;
 	mpu.queue_pos=0;
+	SREG=sreg;
 }
 
 void MPU401_WriteCommand(Bit8u val) { /* SOFTMPU */
@@ -451,12 +462,15 @@ void MPU401_WriteCommand(Bit8u val) { /* SOFTMPU */
 Bit8u MPU401_ReadData(void) { /* SOFTMPU */
 	Bit8u ret=MSG_MPU_ACK;	// HardMPU: we shouldn't be running this function if the queue is empty.
 	bool raw;
+	Bit8u sreg=SREG;	/* HardMPU: see QueueUsed */
+	cli();
 	//if (mpu.queue_used) {
 		if (mpu.queue_pos>=MPU401_QUEUE) mpu.queue_pos-=MPU401_QUEUE;
 		ret=mpu.queue[mpu.queue_pos];
 		raw=(mpu.queue_raw[mpu.queue_pos>>3]&(1<<(mpu.queue_pos&7)))!=0;
 		mpu.queue_pos++;mpu.queue_used--;
 	//}
+	SREG=sreg;
 	/* HardMPU: MIDI IN data (UART mode data, record data such as F0h, F7h,
 	   F8h, F9h, FCh) is not an MPU message, so don't act on it. */
 	if (!mpu.intelligent || mpu.mode==M_UART || raw) return ret;
@@ -803,7 +817,7 @@ void MPU401_ResetDone(void) { /* SOFTMPU */
 }
 
 static void MPU401_Reset(void) {
-	Bit8u i; /* SOFTMPU */
+	Bit8u i,j; /* SOFTMPU */
 
 	mpu.mode=(mpu.intelligent ? M_INTELLIGENT : M_UART);
 	PIC_RemoveEvents(EOI_HANDLER);
@@ -858,7 +872,7 @@ static void MPU401_Reset(void) {
 	mpu.rec.excl_to_host=false;
 	for (i=0;i<16;i++) mpu.rec.prog[i]=0xff;
 	mpu.rec.host_status=0;
-	for (i=0;i<MIDI_IN_NOTES;i++) mpu.rec.notes[i][1]=0xff;
+	for (i=0;i<16;i++) for (j=0;j<16;j++) mpu.rec.notes[i][j]=0;
 	mpu.in.status=0;
 	mpu.in.pos=0;
 	mpu.in.len=0;
@@ -998,46 +1012,33 @@ static void HostVoice(Bit8u* msg, Bit8u len)
 	for (;i<len;i++) QueueRaw(msg[i]);
 }
 
-/* HardMPU: MIDI IN TABLE. Remember held notes so ALL NOTES OFF can be
-   turned into NOTE OFFs. Only MIDI_IN_NOTES notes; more are forgotten. */
+/* HardMPU: MIDI IN TABLE. One bit per channel and key, so ALL NOTES OFF
+   can be turned into NOTE OFFs for every held note (a real MPU-PC98 did
+   so for 40 notes). */
 static void NoteOn(Bit8u ch, Bit8u key)
 {
-	Bit8u i, free=0xff;
-	for (i=0;i<MIDI_IN_NOTES;i++) {
-		if (mpu.rec.notes[i][1]==0xff) {if (free==0xff) free=i;}
-		else if (mpu.rec.notes[i][0]==ch && mpu.rec.notes[i][1]==key) return;
-	}
-	if (free==0xff) return;
-	mpu.rec.notes[free][0]=ch;
-	mpu.rec.notes[free][1]=key;
+	mpu.rec.notes[ch][key>>3]|=(1<<(key&7));
 }
 
 static void NoteOff(Bit8u ch, Bit8u key)
 {
-	Bit8u i;
-	for (i=0;i<MIDI_IN_NOTES;i++)
-		if (mpu.rec.notes[i][1]==key && mpu.rec.notes[i][0]==ch) mpu.rec.notes[i][1]=0xff;
+	mpu.rec.notes[ch][key>>3]&=~(1<<(key&7));
 }
 
 /* ALL NOTES OFF on channel ch: NOTE OFF (9n kk 00) for each held note,
    highest key first; nothing if no notes are held. */
 static void AllNotesOff(Bit8u ch, bool tohost)
 {
-	Bit8u i, best, msg[3];
-	for (;;) {
-		best=0xff;
-		for (i=0;i<MIDI_IN_NOTES;i++) {
-			if (mpu.rec.notes[i][1]==0xff || mpu.rec.notes[i][0]!=ch) continue;
-			if (best==0xff || mpu.rec.notes[i][1]>mpu.rec.notes[best][1]) best=i;
-		}
-		if (best==0xff) return;
+	Bit8u key=128, msg[3];
+	while (key--) {
+		if (!(mpu.rec.notes[ch][key>>3]&(1<<(key&7)))) continue;
 		if (tohost) {
-			msg[0]=0x90|ch; msg[1]=mpu.rec.notes[best][1]; msg[2]=0;
+			msg[0]=0x90|ch; msg[1]=key; msg[2]=0;
 			HostTiming();
 			HostVoice(msg,3);
 		}
-		mpu.rec.notes[best][1]=0xff;
 	}
+	for (key=0;key<16;key++) mpu.rec.notes[ch][key]=0;
 }
 
 /* HardMPU: A complete MIDI VOICE message from MIDI IN (sections 5.1, 5.5;
