@@ -135,6 +135,8 @@ static struct {
 		Bit8u cth_rate,cth_counter;
 		bool clock_to_host,cth_active;
 		Bit8u midi_metro,metro_meas;	/* HardMPU: $E4, $E6 */
+		bool no_rt;				/* HardMPU: $32 NO REAL TIME */
+		Bit8u mclk_counter;		/* HardMPU: internal clocks since the last F8h */
 	} clock;
 	/* HardMPU: MIDI IN and recording (MPU-401 Technical Reference
 	   Manual 1.5A, sections 3 to 6) */
@@ -218,9 +220,10 @@ void MPU401_WriteCommand(Bit8u val) { /* SOFTMPU */
 	}
 	if (val<=0x2f) {
 		switch (val&3) { /* MIDI stop, start, continue */
-			case 1: {MIDI_RawOutByte(0xfc);mpu.rec.midi_started=false;break;}
-			case 2: {MIDI_RawOutByte(0xfa);mpu.rec.midi_started=true;mpu.rec.meas_counter=0;break;}
-			case 3: {MIDI_RawOutByte(0xfb);mpu.rec.midi_started=true;break;}
+			case 1: {if (!mpu.clock.no_rt) MIDI_RawOutByte(0xfc);mpu.rec.midi_started=false;break;}
+			case 2: {if (!mpu.clock.no_rt) MIDI_RawOutByte(0xfa);mpu.rec.midi_started=true;
+				mpu.rec.meas_counter=0;mpu.clock.mclk_counter=0;break;}
+			case 3: {if (!mpu.clock.no_rt) MIDI_RawOutByte(0xfb);mpu.rec.midi_started=true;break;}
 		}
 		switch (val&0xc) {
 			case  0x4:      /* Stop */
@@ -300,6 +303,10 @@ void MPU401_WriteCommand(Bit8u val) { /* SOFTMPU */
 			mpu.clock.clock_to_host=true;
 			break;
 		/* HardMPU: MIDI IN switches (sections 5.2, 5.5) */
+		case 0x32:      /* HardMPU: NO REAL TIME, stops F8h on MIDI OUT */
+			mpu.clock.no_rt=true;
+			ClockUpdate();
+			break;
 		case 0x33: mpu.rec.all_thru_off=true; break;
 		case 0x34: mpu.rec.with_timing=true; break;
 		case 0x35: mpu.rec.mode_mess=true; break;
@@ -406,7 +413,7 @@ void MPU401_WriteCommand(Bit8u val) { /* SOFTMPU */
 			break;
 		case 0xff:      /* Reset MPU-401 */
 			/*LOG(LOG_MISC,LOG_NORMAL)("MPU-401:Reset %X",val);*/ /* SOFTMPU */
-            MIDI_RawOutByte(0xfc);	/* HardMPU: a real MPU-PC98 sends MIDI STOP */
+            if (!mpu.clock.no_rt) MIDI_RawOutByte(0xfc);	/* HardMPU: a real MPU-PC98 sends MIDI STOP */
             PIC_AddEvent(RESET_DONE,MPU401_RESETBUSY);
 			mpu.state.reset=true;
 			MPU401_Reset();
@@ -702,6 +709,12 @@ void MPU401_Event(void) {
 	/* HardMPU: The record counter runs even while the host has a request
 	   to answer. One event is one internal clock. */
 	if (mpu.rec.state==R_ON) RecClock();
+	/* HardMPU: MIDI CLOCK (F8h) to MIDI OUT at all times unless $32 (section
+	   5.2), every timebase/24 internal clocks (timebase is kept divided by 4) */
+	if (!mpu.clock.no_rt && ++mpu.clock.mclk_counter>=mpu.clock.timebase/6) {
+		mpu.clock.mclk_counter=0;
+		MIDI_RawOutByte(0xf8);
+	}
 	if (!mpu.state.playing) goto next_event;	/* HardMPU: recording only */
 	if (mpu.state.irq_pending) goto next_event;
 	for (i=0;i<8;i++) { /* Decrease counters */
@@ -824,11 +837,15 @@ static void MPU401_Reset(void) {
 	mpu.in.pos=0;
 	mpu.in.len=0;
 	mpu.in.sysex=false;
+	mpu.clock.no_rt=false;
+	mpu.clock.mclk_counter=0;
+	ClockUpdate();	/* F8h runs from reset */
 }
 
 /* HardMPU: The internal clock (MPU_EVENT) runs while playing or recording */
 static bool ClockNeeded(void) {
-	return mpu.state.playing || mpu.rec.state==R_ON;
+	if (mpu.mode!=M_INTELLIGENT) return false;	/* no F8h in UART mode */
+	return mpu.state.playing || mpu.rec.state==R_ON || !mpu.clock.no_rt;
 }
 
 static void ClockUpdate(void) {

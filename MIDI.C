@@ -35,6 +35,8 @@
 #include "config.h"
 #include <util/delay.h>
 #include <avr/pgmspace.h>
+#include <avr/io.h>
+#include <avr/interrupt.h>
 
 /* SOFTMPU: Additional defines, typedefs etc. for C */
 typedef unsigned long Bit32u;
@@ -122,11 +124,14 @@ static void PlayMsg(Bit8u* msg, Bitu len)
 {
 	// despite the name of this function, we're just going to buffer this message to send later.
 	for (Bitu i = 0; i < len; i++) {
+		Bit8u sreg = SREG;	/* HardMPU: the timer interrupt also adds bytes (F8h) */
+		cli();
 		unsigned int next = (unsigned int)(midi_out_buff.head + 1) % RAWBUF;
 		if (next != midi_out_buff.tail) {
 			midi_out_buff.buffer[midi_out_buff.head] = msg[i];
 			midi_out_buff.head = next;
 		}
+		SREG = sreg;
 	}
 }
 
