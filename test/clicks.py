@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""clicks.py - measure the tempo of MPUTEST M.
+
+MPUTEST M plays 64 wood block clicks on channel 10 at tempo 120, so the
+first to the last click should take 31.5 s (63 beats x 0.5 s).
+
+    python3 clicks.py midi [/dev/snd/midiCxDy]   time NOTE ONs on MIDI IN
+    python3 clicks.py wav FILE.wav                find clicks in a recording
+
+midi: connect the MPU's MIDI OUT (or the sound module's MIDI THRU) to this
+PC's MIDI IN, run this, then MPUTEST M. Stop with Ctrl-C after the last
+click. Times come from this PC's clock, as the bytes arrive.
+
+wav: the loudest channel of the file is used. A click is where the level
+rises past a fifth of the loudest click after at least 0.2 s of quiet.
+"""
+import os, select, signal, sys, time
+
+BEATS_EXPECTED = 64
+SPAN_EXPECTED = 31.5
+
+
+def report(times, unit="s"):
+    n = len(times)
+    print("%d clicks" % n)
+    if n < 2:
+        return
+    span = times[-1] - times[0]
+    iv = [b - a for a, b in zip(times, times[1:])]
+    mean = span / (n - 1)
+    print("first to last  %.4f s   (%.4f s at the right tempo for %d clicks)"
+          % (span, (n - 1) * 0.5, n))
+    print("beat           %.5f s   min %.5f  max %.5f" % (mean, min(iv), max(iv)))
+    print("tempo          %.3f   (120 expected, %+.2f %%)"
+          % (60 / mean, (60 / mean / 120 - 1) * 100))
+
+
+def midi(dev):
+    fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+
+    def stop(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    times = []
+    status = 0
+    data = []
+    print("waiting for NOTE ONs on", dev, "(Ctrl-C to stop)")
+    try:
+        while True:
+            r, _, _ = select.select([fd], [], [], 0.5)
+            if not r:
+                continue
+            t = time.monotonic()
+            for b in os.read(fd, 256):
+                if b >= 0xF8:
+                    continue
+                if b & 0x80:
+                    status = b
+                    data = []
+                    continue
+                data.append(b)
+                if status & 0xF0 == 0x90 and len(data) == 2:
+                    if data[1]:
+                        times.append(t)
+                        sys.stderr.write("\r%d clicks " % len(times))
+                    data = []
+                elif status & 0xF0 in (0x80, 0xA0, 0xB0, 0xE0) and len(data) == 2:
+                    data = []
+                elif status & 0xF0 in (0xC0, 0xD0):
+                    data = []
+    except KeyboardInterrupt:
+        pass
+    print()
+    report(times)
+
+
+def wav(path):
+    import numpy as np
+    from scipy.io import wavfile
+    rate, d = wavfile.read(path)
+    if d.ndim == 1:
+        d = d[:, None]
+    d = d.astype(np.float64)
+    ch = int(np.argmax((d ** 2).sum(axis=0)))
+    x = np.abs(d[:, ch])
+    # envelope: 1 ms peak
+    w = max(1, rate // 1000)
+    env = x[: len(x) // w * w].reshape(-1, w).max(axis=1)
+    thr = env.max() / 5
+    quiet = int(0.2 * 1000)
+    times = []
+    last = -quiet
+    for i, v in enumerate(env):
+        if v >= thr and i - last >= quiet:
+            # refine to the first sample over the threshold in this 1 ms
+            seg = x[i * w:(i + 1) * w]
+            j = int(np.argmax(seg >= thr))
+            times.append((i * w + j) / rate)
+        if v >= thr / 4:
+            last = i
+    print("%s: %d Hz, channel %d of %d used" % (path, rate, ch, d.shape[1]))
+    report(times)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "midi":
+        midi(sys.argv[2] if len(sys.argv) > 2 else "/dev/snd/midiC4D0")
+    elif len(sys.argv) >= 3 and sys.argv[1] == "wav":
+        wav(sys.argv[2])
+    else:
+        print(__doc__)
