@@ -220,7 +220,9 @@ void MPU401_WriteCommand(Bit8u val) { /* SOFTMPU */
 	}
 	if (val<=0x2f) {
 		switch (val&3) { /* MIDI stop, start, continue */
-			case 1: {if (!mpu.clock.no_rt) MIDI_RawOutByte(0xfc);mpu.rec.midi_started=false;break;}
+			case 1: {	/* HardMPU: FC only after a start, as a real MPU-PC98 */
+				if (!mpu.clock.no_rt && mpu.rec.midi_started) MIDI_RawOutByte(0xfc);
+				mpu.rec.midi_started=false;break;}
 			case 2: {if (!mpu.clock.no_rt) MIDI_RawOutByte(0xfa);mpu.rec.midi_started=true;
 				mpu.rec.meas_counter=0;mpu.clock.mclk_counter=0;break;}
 			case 3: {if (!mpu.clock.no_rt) MIDI_RawOutByte(0xfb);mpu.rec.midi_started=true;break;}
@@ -715,7 +717,14 @@ void MPU401_Event(void) {
 		mpu.clock.mclk_counter=0;
 		MIDI_RawOutByte(0xf8);
 	}
-	if (!mpu.state.playing) goto next_event;	/* HardMPU: recording only */
+	if (!mpu.state.playing) {	/* HardMPU: recording or idle */
+		/* CLOCK TO HOST ($95) also while stopped, as a real MPU-PC98 */
+		if (mpu.clock.clock_to_host && ++mpu.clock.cth_counter>=mpu.clock.cth_rate) {
+			mpu.clock.cth_counter=0;
+			QueueByte(MSG_MPU_CLOCK);
+		}
+		goto next_event;
+	}
 	if (mpu.state.irq_pending) goto next_event;
 	for (i=0;i<8;i++) { /* Decrease counters */
 		if (mpu.state.amask&(1<<i)) {
