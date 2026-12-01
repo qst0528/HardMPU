@@ -66,6 +66,25 @@ STIM = {
          (300, h("90 3E 40"))],    # a USB MIDI interface drops data
                                    # bytes with no status after EXCLUSIVE
 }
+# FULL TEST (MPUTEST F)
+STIM[31] = STIM[16]                                     # $30
+STIM[32] = NOTES                                        # $32
+STIM[33] = NOTES                                        # $89, $8A
+STIM[34] = [(0, h("90 3C 40")), (100, h("80 3C 40"))]   # $8C
+STIM[35] = STIM[24]                                     # $90
+STIM[37] = STIM[19]                                     # $96
+STIM[38] = STIM[26]                                     # $B9
+STIM[40] = NOTES                                        # $E4, $E6
+STIM[42] = NOTES                                        # $03
+STIM[43] = NOTES                                        # tempo 50
+STIM[44] = NOTES                                        # timebase 192
+STIM[45] = NOTES                                        # $2A
+# T46: 40 short notes, 20 ms apart, while the host does not read
+STIM[46] = [(i * 20, bytes([0x90, 0x30 + i, 0x40, 0x80, 0x30 + i, 0x40]))
+            for i in range(40)]
+# T47: 40 notes held (more than HardMPU's 32-note table), then ALL NOTES OFF
+STIM[47] = [(i * 10, bytes([0x90, 0x30 + i, 0x40])) for i in range(40)] + \
+           [(600, h("B0 7B 00"))]
 STIM[12] = STIM[11]
 STIM[14] = STIM[13]
 STIM[15] = STIM[13]

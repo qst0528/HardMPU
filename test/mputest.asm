@@ -14,6 +14,8 @@
 ;   MPUTEST > RESULT.TXT       MPU at E0D0h
 ;   MPUTEST P=C4 > RESULT.TXT  MPU at C4D0h
 ;   MPUTEST S                  look for an MPU at C0D0h-FCD0h (reads only)
+;   MPUTEST F > RESULT.TXT     FULL TEST: also T31-T47 (switches and
+;                              cases the first run left out)
 ;
 ; Delays use port 5Fh (about 0.6 us per write) and are only approximate;
 ; the timing bytes the MPU sends tell the real clock counts.
@@ -36,6 +38,8 @@ OP_WAIT	equ	3		; WAIT ms    wait, reading data
 OP_MARK	equ	4		; MARK n     $DF F0 7D 01 n F7 (tells mpuloop.py the test)
 OP_SHOW	equ	5		; SHOW str   print label and bytes read, clear
 OP_TEST	equ	6		; TEST str   reset the MPU, clear, print title
+OP_FULL	equ	7		; FULL       stop here unless F (FULL TEST) was given
+OP_SLEEP equ	8		; SLEEP ms   wait without reading (the MPU's buffer fills)
 
 %macro CMD 1
 	db	OP_CMD,%1
@@ -58,9 +62,16 @@ OP_TEST	equ	6		; TEST str   reset the MPU, clear, print title
 	db	OP_TEST
 	dw	%1
 %endmacro
+%macro FULL 0
+	db	OP_FULL
+%endmacro
+%macro SLEEP 1
+	db	OP_SLEEP
+	dw	%1
+%endmacro
 
 start:
-	; command line: S = scan, P=xx = port xxD0h
+	; command line: S = scan, P=xx = port xxD0h, F = FULL TEST
 	mov	si,81h
 .arg:	lodsb
 	cmp	al,0Dh
@@ -68,7 +79,11 @@ start:
 	and	al,0DFh
 	cmp	al,'S'
 	je	scan
-	cmp	al,'P'
+	cmp	al,'F'
+	jne	.notf
+	mov	byte [full],1
+	jmp	.arg
+.notf:	cmp	al,'P'
 	jne	.arg
 	lodsb
 	cmp	al,'='
@@ -88,6 +103,11 @@ start:
 	call	puthex
 	mov	dx,msg_d0h
 	call	puts
+	cmp	byte [full],0
+	je	.nofull
+	mov	dx,msg_full
+	call	puts
+.nofull:
 	; reset twice in case it is in UART mode
 	mov	al,0FFh
 	call	cmd
@@ -154,7 +174,7 @@ run:	lodsb
 	pop	si
 	jmp	run
 .n5:	cmp	al,OP_TEST
-	jne	.end			; unknown opcode: stop
+	jne	.n6
 	lodsw
 	push	ax
 	mov	al,0FFh
@@ -166,6 +186,17 @@ run:	lodsb
 	call	puts
 	mov	dx,msg_crlf
 	call	puts
+	jmp	run
+.n6:	cmp	al,OP_FULL
+	jne	.n7
+	cmp	byte [full],0
+	je	.end
+	jmp	run
+.n7:	cmp	al,OP_SLEEP
+	jne	.end			; unknown opcode: stop
+	lodsw
+	mov	cx,ax
+	call	sleepms
 	jmp	run
 .end:
 	mov	al,0FFh
@@ -439,6 +470,187 @@ script:
 	WAIT	1500
 	SHOW	l_data
 
+	; ---- FULL TEST: switches and cases T1-T30 leave out ----
+	FULL
+
+	TEST	t31			; $30 ALL NOTES OFF : OFF (same input as T16)
+	CMD	30h
+	MARK	31
+	CMD	22h
+	WAIT	1500
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t32			; $32 NO REAL TIME: no F8/FA/FC on MIDI OUT
+	CMD	32h
+	MARK	32
+	CMD	22h
+	WAIT	1500
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t33			; $88 then $89, $8B then $8A: back to defaults
+	CMD	88h
+	CMD	89h
+	CMD	8Bh
+	CMD	8Ah
+	MARK	33
+	WAIT	1500
+	SHOW	l_data
+
+	TEST	t34			; $8C SEND MEASURE END : OFF
+	CMD	8Ch
+	MARK	34
+	CMD	22h
+	WAIT	3000
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t35			; $90 REAL TIME AFFECTION : OFF (same input as T24)
+	CMD	90h
+	MARK	35
+	CMD	20h
+	WAIT	1500
+	SHOW	l_20w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t36			; $95 then $94: CLOCK TO HOST off again
+	CMD	95h
+	CMD	94h
+	MARK	36
+	WAIT	1000
+	SHOW	l_wait
+
+	TEST	t37			; $97 then $96: EXCLUSIVE TO HOST off again
+	CMD	97h
+	CMD	96h
+	MARK	37
+	CMD	22h
+	WAIT	1500
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t38			; $B9 clears the PROGRAM CHANGE TABLE
+	MARK	38
+	WAIT	800
+	SHOW	l_wait
+	CMD	0B9h
+	WAIT	50
+	SHOW	l_b9
+	CMD	22h
+	WAIT	300
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t39			; $BA clears the RECORD COUNTER
+	MARK	39
+	CMD	22h
+	WAIT	150
+	SHOW	l_22
+	CMD	0BAh
+	WAIT	20
+	SHOW	l_ba
+	CMD	0ABh
+	WAIT	50
+	SHOW	l_ab
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t40			; $E4 6, $E6 4: measure of 24 MIDI clocks
+	CMD	0E4h
+	DAT	6
+	CMD	0E6h
+	DAT	4
+	MARK	40
+	CMD	22h
+	WAIT	1500
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t41			; $E7 30h with $95: CLOCK TO HOST rate
+	CMD	0E7h
+	DAT	30h
+	CMD	95h
+	MARK	41
+	WAIT	1000
+	SHOW	l_wait
+
+	TEST	t42			; $20 stand-by, then $03 MIDI CONTINUE
+	MARK	42
+	CMD	20h
+	WAIT	200
+	SHOW	l_20
+	CMD	03h
+	WAIT	500
+	SHOW	l_03
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t43			; tempo 50 ($E0 32h) while recording
+	CMD	0E0h
+	DAT	32h
+	MARK	43
+	CMD	22h
+	WAIT	1500
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t44			; timebase 192 ($C8) while recording
+	CMD	0C8h
+	MARK	44
+	CMD	22h
+	WAIT	1500
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t45			; record while playing ($2A), no tracks active
+	MARK	45
+	CMD	2Ah
+	WAIT	1500
+	SHOW	l_2a
+	CMD	15h
+	WAIT	100
+	SHOW	l_15
+
+	TEST	t46			; host does not read while MIDI IN comes (buffer full)
+	MARK	46
+	CMD	22h
+	SLEEP	1500
+	WAIT	500
+	SHOW	l_22s
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
+	TEST	t47			; 40 notes held, then ALL NOTES OFF
+	MARK	47
+	CMD	22h
+	WAIT	2000
+	SHOW	l_22w
+	CMD	11h
+	WAIT	100
+	SHOW	l_11
+
 	db	OP_END
 
 t1	db	'T1 22h start record, 11h stop record$'
@@ -467,6 +679,23 @@ t27	db	'T27 same, ch 1 only$'
 t28	db	'T28 COMMON with 38h$'
 t29	db	'T29 95h clock to host while stopped$'
 t30	db	'T30 UART mode$'
+t31	db	'T31 30h ALL NOTES OFF off$'
+t32	db	'T32 32h NO REAL TIME$'
+t33	db	'T33 88h 89h 8Bh 8Ah back to defaults$'
+t34	db	'T34 8Ch SEND MEASURE END off$'
+t35	db	'T35 90h REAL TIME AFFECTION off$'
+t36	db	'T36 95h then 94h CLOCK TO HOST off$'
+t37	db	'T37 97h then 96h EXCLUSIVE TO HOST off$'
+t38	db	'T38 B9h clear PROGRAM CHANGE table$'
+t39	db	'T39 BAh clear record counter$'
+t40	db	'T40 E4h 6, E6h 4 measure of 24 MIDI clocks$'
+t41	db	'T41 E7h 30h CLOCK TO HOST rate$'
+t42	db	'T42 20h stand-by, then 03h MIDI CONTINUE$'
+t43	db	'T43 tempo 50 (E0h 32h) while recording$'
+t44	db	'T44 timebase 192 (C8h) while recording$'
+t45	db	'T45 2Ah record while playing, no tracks$'
+t46	db	'T46 host not reading, MIDI IN fills the buffer$'
+t47	db	'T47 40 notes held, then ALL NOTES OFF$'
 l_22	db	'  22h  :$'
 l_22w	db	'  22h..:$'
 l_20	db	'  20h  :$'
@@ -477,6 +706,12 @@ l_ab	db	'  ABh  :$'
 l_11	db	'  11h  :$'
 l_data	db	'  data :$'
 l_3f	db	'  3Fh  :$'
+l_b9	db	'  B9h  :$'
+l_ba	db	'  BAh  :$'
+l_03	db	'  03h  :$'
+l_2a	db	'  2Ah..:$'
+l_15	db	'  15h  :$'
+l_22s	db	'  22h, not read, then read:$'
 
 ; ---- scan: read the status port of each address, write nothing ----
 ; An idle MPU reads with bit 6 (DRR) = 0 and bit 7 (DSR) = 1; nothing on
@@ -592,6 +827,22 @@ waitms:
 	pop	ax
 	ret
 
+; sleepms: wait about CX ms without reading the MPU
+sleepms:
+	push	ax
+	push	cx
+	jcxz	.e
+.o:	push	cx
+	mov	cx,600
+.i:	out	5Fh,al
+	out	5Fh,al
+	loop	.i
+	pop	cx
+	loop	.o
+.e:	pop	cx
+	pop	ax
+	ret
+
 clearbuf:
 	mov	word [bufn],0
 	ret
@@ -691,7 +942,7 @@ puthex:	push	ax
 .p:	mov	dl,al
 	jmp	putc
 
-msg_title db	'MPUTEST 4 - MPU-401 MIDI IN / recording test, MPU at $'
+msg_title db	'MPUTEST 5 - MPU-401 MIDI IN / recording test, MPU at $'
 msg_d0h	db	'D0h',13,10,'$'
 msg_d2h	db	'D2h: $'
 msg_scan db	'Status port of each address (MPU idle: 8xh-Bxh, bit 6 = 0)',13,10,'$'
@@ -699,6 +950,8 @@ msg_maybe db	'  <- maybe an MPU$'
 msg_nompu db	'No answer from the MPU.',13,10,'$'
 msg_cont db	13,10,'        $'
 msg_crlf db	13,10,'$'
+msg_full db	'FULL TEST (T1-T47)',13,10,'$'
+full	db	0
 
 datap	dw	0E0D0h
 statp	dw	0E0D2h
