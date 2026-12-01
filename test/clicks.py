@@ -21,7 +21,25 @@ BEATS_EXPECTED = 64
 SPAN_EXPECTED = 31.5
 
 
+def longest_run(times, lo=0.4, hi=0.6):
+    """The longest run of clicks spaced lo..hi s apart (MPUTEST M's beats),
+    so other sounds in a long recording are left out."""
+    best = (0, 0)
+    start = 0
+    for i in range(1, len(times) + 1):
+        if i == len(times) or not lo <= times[i] - times[i - 1] <= hi:
+            if i - start > best[1] - best[0]:
+                best = (start, i)
+            start = i
+    return times[best[0]:best[1]]
+
+
 def report(times, unit="s"):
+    run = longest_run(times)
+    if len(run) != len(times):
+        print("%d sounds, the longest run 0.4-0.6 s apart is %d clicks from %.3f s"
+              % (len(times), len(run), run[0] if run else 0))
+    times = run
     n = len(times)
     print("%d clicks" % n)
     if n < 2:
@@ -46,6 +64,8 @@ def midi(dev):
     times = []
     status = 0
     data = []
+    total = 0
+    other = bytearray()     # bytes that are not F8, for a look afterwards
     print("waiting for NOTE ONs on", dev, "(Ctrl-C to stop)")
     try:
         while True:
@@ -53,7 +73,10 @@ def midi(dev):
             if not r:
                 continue
             t = time.monotonic()
-            for b in os.read(fd, 256):
+            got = os.read(fd, 256)
+            total += len(got)
+            other += bytes(b for b in got if b != 0xF8)
+            for b in got:
                 if b >= 0xF8:
                     continue
                 if b & 0x80:
@@ -73,6 +96,8 @@ def midi(dev):
     except KeyboardInterrupt:
         pass
     print()
+    print("%d bytes came in, %d of them not F8; first ones: %s"
+          % (total, len(other), other[:48].hex(" ").upper()))
     report(times)
 
 
