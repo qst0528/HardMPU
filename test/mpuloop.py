@@ -62,7 +62,8 @@ STIM = {
     28: [(0, h("F2 10 20")), (100, h("F3 05")), (200, h("F6")),
          (300, h("90 3C 40"))],
     30: [(0, h("90 3C 40")), (100, h("FE")), (200, h("F0 01 02 F7")),
-         (300, h("3E 40"))],
+         (300, h("90 3E 40"))],    # a USB MIDI interface drops data
+                                   # bytes with no status after EXCLUSIVE
 }
 STIM[12] = STIM[11]
 STIM[14] = STIM[13]
