@@ -149,6 +149,7 @@ static struct {
 		/* switches */
 		bool thru;				/* $88/$89 MIDI THRU */
 		bool all_thru_off;		/* $33 */
+		bool ano_off;			/* $30 ALL NOTES OFF : OFF */
 		bool with_timing;		/* $34 */
 		bool mode_mess;			/* $35 */
 		bool excl_thru;			/* $37, $97 cancels it */
@@ -230,6 +231,7 @@ void MPU401_WriteCommand(Bit8u val) { /* SOFTMPU */
 		switch (val&0xc) {
 			case  0x4:      /* Stop */
 				mpu.state.playing=false;
+				if (!mpu.rec.ano_off)	/* HardMPU: $30 */
 				for (i=0xb0;i<0xbf;i++) {  /* All notes off */
 					MIDI_RawOutByte(i);
 					MIDI_RawOutByte(0x7b);
@@ -252,6 +254,18 @@ void MPU401_WriteCommand(Bit8u val) { /* SOFTMPU */
 			case 0x10:      /* Stop recording */
 				if (mpu.rec.state==R_ON) {
 					/* ACK first, then the final timing byte and DATA END */
+					QueueByte(MSG_MPU_ACK);
+					QueueRaw(mpu.rec.counter);
+					QueueRaw(MSG_MPU_END);
+					mpu.rec.host_status=0;
+					mpu.rec.state=R_OFF;
+					mpu.rec.counter=0;
+					ClockUpdate();
+					return;
+				}
+				if (mpu.rec.state==R_STANDBY) {
+					/* a real MPU-PC98 also ends a stand-by with the
+					   timing byte and DATA END */
 					QueueByte(MSG_MPU_ACK);
 					QueueRaw(mpu.rec.counter);
 					QueueRaw(MSG_MPU_END);
@@ -309,6 +323,7 @@ void MPU401_WriteCommand(Bit8u val) { /* SOFTMPU */
 			mpu.clock.no_rt=true;
 			ClockUpdate();
 			break;
+		case 0x30: mpu.rec.ano_off=true; break;
 		case 0x33: mpu.rec.all_thru_off=true; break;
 		case 0x34: mpu.rec.with_timing=true; break;
 		case 0x35: mpu.rec.mode_mess=true; break;
@@ -394,6 +409,7 @@ void MPU401_WriteCommand(Bit8u val) { /* SOFTMPU */
 			for (i=0;i<16;i++) mpu.rec.prog[i]=0xff;	/* HardMPU: and PROGRAM CHANGE TABLE */
 			/* fall through */
 		case 0xb8:      /* Clear play counters */
+			if (!mpu.rec.ano_off)	/* HardMPU: $30 */
 			for (i=0xb0;i<0xbf;i++) {  /* All notes off */
 				MIDI_RawOutByte((Bit8u)i);
 				MIDI_RawOutByte(0x7b);
@@ -415,7 +431,7 @@ void MPU401_WriteCommand(Bit8u val) { /* SOFTMPU */
 			break;
 		case 0xff:      /* Reset MPU-401 */
 			/*LOG(LOG_MISC,LOG_NORMAL)("MPU-401:Reset %X",val);*/ /* SOFTMPU */
-            if (!mpu.clock.no_rt) MIDI_RawOutByte(0xfc);	/* HardMPU: a real MPU-PC98 sends MIDI STOP */
+            MIDI_RawOutByte(0xfc);	/* HardMPU: a real MPU-PC98 sends MIDI STOP, also after $32 */
             PIC_AddEvent(RESET_DONE,MPU401_RESETBUSY);
 			mpu.state.reset=true;
 			MPU401_Reset();
@@ -829,6 +845,7 @@ static void MPU401_Reset(void) {
 	mpu.rec.midi_started=false;
 	mpu.rec.thru=true;
 	mpu.rec.all_thru_off=false;
+	mpu.rec.ano_off=false;
 	mpu.rec.with_timing=false;
 	mpu.rec.mode_mess=false;
 	mpu.rec.excl_thru=false;
@@ -1040,7 +1057,7 @@ static void MidiInVoice(Bit8u* msg, Bit8u len)
 	   channels, and with $33 all channels. LOCAL CONTROL (7Ah) is never
 	   passed. */
 	if ((mpu.rec.thru || (!acceptable && !mpu.rec.all_thru_off)) &&
-		!(cc && msg[1]==0x7a)) ThruOut(msg,len);
+		!(cc && msg[1]==0x7a) && !(allnotesoff && mpu.rec.ano_off)) ThruOut(msg,len);
 
 	/* MIDI IN TABLE */
 	if (st==0x90 && msg[2]) NoteOn(ch,msg[1]);
