@@ -60,6 +60,7 @@ static void MPU401_Reset(void);
 static void MPU401_EOIHandlerDispatch(void);
 static void ClockUpdate(void); /* HardMPU: recording */
 static bool ClockNeeded(void);
+static void ClockSchedule(void);
 static void RecClock(void);
 static void RecStandby(void);
 static void RecStart(void);
@@ -67,7 +68,7 @@ static void RecStart(void);
 #define MPU401_VERSION  0x15
 #define MPU401_REVISION 0x01
 #define MPU401_QUEUE 64 /* HardMPU: Was 32, room for MIDI IN in UART mode */
-#define MPU401_TIMECONSTANT 58000 /* SOFTMPU: Was 60000 */
+#define MPU401_TIMECONSTANT 60000 /* HardMPU: exact with a 4 kHz timer (SoftMPU used 58000) */
 #define MPU401_RESETBUSY 27*(RTCFREQ/1000) /* SOFTMPU */
 
 enum MpuMode { M_UART,M_INTELLIGENT };
@@ -127,6 +128,7 @@ static struct {
 	} state;
 	struct {
 		Bit8u timebase,old_timebase;
+		Bitu frac;	/* HardMPU: carried remainder of the clock period */
 		Bit8u tempo,old_tempo;
 		Bit8u tempo_rel,old_tempo_rel;
 		Bit8u tempo_grad;
@@ -236,6 +238,10 @@ void MPU401_WriteCommand(Bit8u val) { /* SOFTMPU */
 				ClrQueue();
 				break;
 		}
+		/* HardMPU: MIDI START/CONTINUE or play start begins recording that
+		   is on stand-by ($20, then $02), as a real MPU-PC98 does */
+		if (mpu.rec.state==R_STANDBY && (mpu.rec.midi_started || mpu.state.playing))
+			RecStart();
 		/* HardMPU: Record stop, start / stand-by (section 5.1) */
 		switch (val&0x30) {
 			case 0x10:      /* Stop recording */
@@ -400,6 +406,7 @@ void MPU401_WriteCommand(Bit8u val) { /* SOFTMPU */
 			break;
 		case 0xff:      /* Reset MPU-401 */
 			/*LOG(LOG_MISC,LOG_NORMAL)("MPU-401:Reset %X",val);*/ /* SOFTMPU */
+            MIDI_RawOutByte(0xfc);	/* HardMPU: a real MPU-PC98 sends MIDI STOP */
             PIC_AddEvent(RESET_DONE,MPU401_RESETBUSY);
 			mpu.state.reset=true;
 			MPU401_Reset();
@@ -691,7 +698,6 @@ static void UpdateConductor(void) {
 void MPU401_Event(void) {
 	/* SOFTMPU */
 	Bit8u i;
-	Bitu new_time;
 	if (mpu.mode==M_UART) return;
 	/* HardMPU: The record counter runs even while the host has a request
 	   to answer. One event is one internal clock. */
@@ -719,8 +725,7 @@ void MPU401_Event(void) {
 next_event:
 	PIC_RemoveEvents(MPU_EVENT);
 	if (!ClockNeeded()) return;	/* HardMPU: play and record both stopped */
-	if ((new_time=mpu.clock.tempo*mpu.clock.timebase)==0) return;
-        PIC_AddEvent(MPU_EVENT,(Bitu)MPU401_TIMECONSTANT/new_time);
+	ClockSchedule();
 }
 
 static void MPU401_EOIHandlerDispatch(void) {
@@ -827,11 +832,22 @@ static bool ClockNeeded(void) {
 }
 
 static void ClockUpdate(void) {
-	Bitu new_time;
 	if (!ClockNeeded()) {PIC_RemoveEvents(MPU_EVENT);return;}
 	if (PIC_EventPending(MPU_EVENT)) return;	/* already running */
+	mpu.clock.frac=0;
+	ClockSchedule();
+}
+
+/* HardMPU: Schedule the next internal clock. The period in 4 kHz ticks is
+   60000/(tempo*timebase/4); the remainder is carried over so the average
+   rate is exact (e.g. 19.33 ticks at tempo 100, timebase 120). */
+static void ClockSchedule(void) {
+	Bitu new_time,delay;
 	if ((new_time=mpu.clock.tempo*mpu.clock.timebase)==0) return;
-	PIC_AddEvent(MPU_EVENT,(Bitu)MPU401_TIMECONSTANT/new_time);
+	delay=(Bitu)MPU401_TIMECONSTANT/new_time;
+	mpu.clock.frac+=(Bitu)MPU401_TIMECONSTANT%new_time;
+	if (mpu.clock.frac>=new_time) {mpu.clock.frac-=new_time;delay++;}
+	PIC_AddEvent(MPU_EVENT,delay);
 }
 
 /* HardMPU: Internal clocks per measure, from $E4 and $E6.
