@@ -623,17 +623,54 @@ show:
 
 ; ---- DOS output ----
 
+; Output goes to standard output (handle 1) and standard error (handle 2),
+; so the screen shows the progress even with  MPUTEST > RESULT.TXT
+
+; puts: write the '$'-terminated string at DX
 puts:	push	ax
-	mov	ah,9
-	int	21h
+	push	bx
+	push	cx
+	push	di
+	mov	di,dx
+	xor	cx,cx
+.l:	cmp	byte [di],'$'
+	je	.w
+	inc	di
+	inc	cx
+	jmp	.l
+.w:	call	write2
+	pop	di
+	pop	cx
+	pop	bx
 	pop	ax
 	ret
 
+; putc: write the character in DL
 putc:	push	ax
-	mov	ah,2
-	int	21h
+	push	cx
+	push	dx
+	mov	[chbuf],dl
+	mov	dx,chbuf
+	mov	cx,1
+	call	write2
+	pop	dx
+	pop	cx
 	pop	ax
 	ret
+
+; write2: write CX bytes at DX to handles 1 and 2
+write2:	jcxz	.e
+	push	ax
+	push	bx
+	mov	bx,1
+	mov	ah,40h
+	int	21h
+	mov	bx,2
+	mov	ah,40h
+	int	21h
+	pop	bx
+	pop	ax
+.e:	ret
 
 puthex:	push	ax
 	push	cx
@@ -654,7 +691,7 @@ puthex:	push	ax
 .p:	mov	dl,al
 	jmp	putc
 
-msg_title db	'MPUTEST 3 - MPU-401 MIDI IN / recording test, MPU at $'
+msg_title db	'MPUTEST 4 - MPU-401 MIDI IN / recording test, MPU at $'
 msg_d0h	db	'D0h',13,10,'$'
 msg_d2h	db	'D2h: $'
 msg_scan db	'Status port of each address (MPU idle: 8xh-Bxh, bit 6 = 0)',13,10,'$'
@@ -665,5 +702,6 @@ msg_crlf db	13,10,'$'
 
 datap	dw	0E0D0h
 statp	dw	0E0D2h
+chbuf	db	0
 bufn	dw	0
 buf:
