@@ -34,6 +34,7 @@
 /* HardMPU includes */
 #include "config.h"
 #include <util/delay.h>
+#include <avr/pgmspace.h>
 
 /* SOFTMPU: Additional defines, typedefs etc. for C */
 typedef unsigned long Bit32u;
@@ -62,7 +63,8 @@ static const char* MIDI_welcome_msg = "\xf0\x41\x10\x16\x12\x20\x00\x00  *** Har
 
 static Bit8u MIDI_note_off[3] = { 0x80,0x00,0x00 }; /* SOFTMPU */
 
-static const Bit8u MIDI_evt_len[256] = {
+/* HardMPU: in flash to save RAM */
+static const Bit8u MIDI_evt_len[256] PROGMEM = {
   0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,  // 0x00
   0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,  // 0x10
   0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,  // 0x20
@@ -166,7 +168,7 @@ void MIDI_RawOutByte(Bit8u data) {
 	if (data&0x80) {
 		midi.status=data;
 		midi.cmd_pos=0;
-		midi.cmd_len=MIDI_evt_len[data];
+		midi.cmd_len=pgm_read_byte(&MIDI_evt_len[data]);
 	}
 	if (midi.cmd_len) {
 		midi.cmd_buf[midi.cmd_pos++]=data;
