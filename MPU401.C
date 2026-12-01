@@ -243,7 +243,7 @@ void MPU401_WriteCommand(Bit8u val) { /* SOFTMPU */
 			case  0x4:      /* Stop */
 				mpu.state.playing=false;
 				if (!mpu.rec.ano_off)	/* HardMPU: $30 */
-				for (i=0xb0;i<0xbf;i++) {  /* All notes off */
+				for (i=0xb0;i<=0xbf;i++) {  /* All notes off (HardMPU: channel 16 too) */
 					MIDI_RawOutByte(i);
 					MIDI_RawOutByte(0x7b);
 					MIDI_RawOutByte(0);
@@ -421,7 +421,7 @@ void MPU401_WriteCommand(Bit8u val) { /* SOFTMPU */
 			/* fall through */
 		case 0xb8:      /* Clear play counters */
 			if (!mpu.rec.ano_off)	/* HardMPU: $30 */
-			for (i=0xb0;i<0xbf;i++) {  /* All notes off */
+			for (i=0xb0;i<=0xbf;i++) {  /* All notes off (HardMPU: channel 16 too) */
 				MIDI_RawOutByte((Bit8u)i);
 				MIDI_RawOutByte(0x7b);
 				MIDI_RawOutByte(0);
