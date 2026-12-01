@@ -91,6 +91,7 @@ typedef enum MpuRecState MpuRecState;
 #define MSG_MPU_SYSTEM			0xff	/* HardMPU: MIDI system message follows */
 #define MSG_MPU_MEASURE_END		0xf9	/* HardMPU: MPU MARK, after a timing byte */
 #define REC_OVERFLOW			240		/* HardMPU: record counter limit */
+#define MIDI_IN_NOTES			32		/* HardMPU: notes held on MIDI IN we remember */
 
 /* HardMPU: MPU config bits */
 #define CONFIG_SYSEXDELAY		(mpu.config & 0x80)
@@ -155,6 +156,8 @@ static struct {
 		bool rt_affection;		/* $90/$91 */
 		bool excl_to_host;		/* $96/$97 */
 		Bit8u prog[16];			/* PROGRAM CHANGE TABLE, 0xff = none */
+		Bit8u host_status;		/* running status of data sent to the host, 0 = none */
+		Bit8u notes[MIDI_IN_NOTES][2];	/* MIDI IN TABLE: channel, key; key 0xff = free */
 	} rec;
 	struct {					/* MIDI IN message being assembled */
 		Bit8u status;			/* running status, 0 = none */
@@ -241,6 +244,7 @@ void MPU401_WriteCommand(Bit8u val) { /* SOFTMPU */
 					QueueByte(MSG_MPU_ACK);
 					QueueRaw(mpu.rec.counter);
 					QueueRaw(MSG_MPU_END);
+					mpu.rec.host_status=0;
 					mpu.rec.state=R_OFF;
 					mpu.rec.counter=0;
 					ClockUpdate();
@@ -250,9 +254,13 @@ void MPU401_WriteCommand(Bit8u val) { /* SOFTMPU */
 				mpu.rec.counter=0;
 				break;
 			case 0x20:      /* Start recording or stand-by */
+				/* ACK first, then the stored PROGRAM CHANGEs (as a real
+				   MPU-PC98 does) */
+				QueueByte(MSG_MPU_ACK);
 				RecStandby();
 				if (mpu.rec.midi_started || mpu.state.playing) RecStart();
-				break;
+				ClockUpdate();
+				return;
 		}
 		ClockUpdate();
 	}
@@ -296,8 +304,8 @@ void MPU401_WriteCommand(Bit8u val) { /* SOFTMPU */
 		case 0x87: mpu.rec.bender=true; break;
 		case 0x88: mpu.rec.thru=false; break;
 		case 0x89: mpu.rec.thru=true; break;
-		case 0x8a: mpu.rec.data_in_stop=false; break;
-		case 0x8b: mpu.rec.data_in_stop=true; break;
+		case 0x8a: mpu.rec.data_in_stop=false; mpu.rec.host_status=0; break;
+		case 0x8b: mpu.rec.data_in_stop=true; mpu.rec.host_status=0; break;
 		case 0x8c: mpu.rec.measure_end=false; break;
 		case 0x8d: mpu.rec.measure_end=true; break;
 		case 0x90: mpu.rec.rt_affection=false; break;
@@ -805,6 +813,8 @@ static void MPU401_Reset(void) {
 	mpu.rec.rt_affection=true;
 	mpu.rec.excl_to_host=false;
 	for (i=0;i<16;i++) mpu.rec.prog[i]=0xff;
+	mpu.rec.host_status=0;
+	for (i=0;i<MIDI_IN_NOTES;i++) mpu.rec.notes[i][1]=0xff;
 	mpu.in.status=0;
 	mpu.in.pos=0;
 	mpu.in.len=0;
@@ -857,6 +867,7 @@ static void RecClock(void) {
 static void RecStandby(void) {
 	Bit8u ch;
 	mpu.rec.counter=0;
+	mpu.rec.host_status=0;
 	for (ch=0;ch<16;ch++) {
 		if (mpu.rec.prog[ch]==0xff) continue;
 		if (mpu.state.midi_mask&(1<<ch)) {
@@ -908,52 +919,129 @@ static void ThruOut(Bit8u* msg, Bit8u len)
 	for (i=0;i<len;i++) MIDI_RawOutByte(msg[i]);
 }
 
-/* HardMPU: A complete MIDI VOICE message from MIDI IN (sections 5.1, 5.5) */
-static void MidiInVoice(Bit8u* msg, Bit8u len)
+/* HardMPU: Send a voice message to the host after its timing byte (if
+   any), with running status like a real MPU-PC98 */
+static void HostTiming(void)
 {
-	Bit8u st=msg[0]&0xf0, ch=msg[0]&0x0f, i;
-	bool acceptable=(mpu.state.midi_mask&(1<<ch))!=0;
-
-	/* Control changes 7Ah-7Fh are MODE messages; 7Bh is ALL NOTES OFF */
-	bool mode=(st==0xb0 && msg[1]>=0x7a);
-	bool allnotesoff=(st==0xb0 && msg[1]==0x7b);
-
-	/* MIDI THRU: $89 passes all channels. $88 stops the acceptable
-	   channels, and with $33 all channels. */
-	if (mpu.rec.thru || (!acceptable && !mpu.rec.all_thru_off)) ThruOut(msg,len);
-
-	if (!acceptable) return;
-	/* Not sent to the host: ALL NOTES OFF (no MIDI IN TABLE here), MODE
-	   messages without $35, and with BENDER : OFF ($86) after touch,
-	   pitch wheel and control changes 0-63. */
-	if (allnotesoff) return;
-	if (mode && !mpu.rec.mode_mess) return;
-	if (!mpu.rec.bender) {
-		if (st==0xa0 || st==0xd0 || st==0xe0) return;
-		if (st==0xb0 && msg[1]<64) return;
-	}
-
 	if (mpu.rec.state==R_ON) {
 		QueueRaw(mpu.rec.counter);		/* leading timing byte */
 		mpu.rec.counter=0;
-	} else {
-		if (st==0xc0) mpu.rec.prog[ch]=msg[1];	/* PROGRAM CHANGE TABLE */
-		if (!mpu.rec.data_in_stop) return;
-		if (mpu.rec.with_timing) QueueRaw(0);	/* $34: dummy timing byte */
+	} else if (mpu.rec.state==R_STANDBY || mpu.rec.with_timing) {
+		QueueRaw(0);					/* stand-by, or $34: timing byte 0 */
 	}
-	/* The status byte is always sent (no running status to the host) */
-	for (i=0;i<len;i++) QueueRaw(msg[i]);
+}
+
+static void HostVoice(Bit8u* msg, Bit8u len)
+{
+	Bit8u i=0;
+	if (msg[0]==mpu.rec.host_status) i=1;	/* running status */
+	mpu.rec.host_status=msg[0];
+	for (;i<len;i++) QueueRaw(msg[i]);
+}
+
+/* HardMPU: MIDI IN TABLE. Remember held notes so ALL NOTES OFF can be
+   turned into NOTE OFFs. Only MIDI_IN_NOTES notes; more are forgotten. */
+static void NoteOn(Bit8u ch, Bit8u key)
+{
+	Bit8u i, free=0xff;
+	for (i=0;i<MIDI_IN_NOTES;i++) {
+		if (mpu.rec.notes[i][1]==0xff) {if (free==0xff) free=i;}
+		else if (mpu.rec.notes[i][0]==ch && mpu.rec.notes[i][1]==key) return;
+	}
+	if (free==0xff) return;
+	mpu.rec.notes[free][0]=ch;
+	mpu.rec.notes[free][1]=key;
+}
+
+static void NoteOff(Bit8u ch, Bit8u key)
+{
+	Bit8u i;
+	for (i=0;i<MIDI_IN_NOTES;i++)
+		if (mpu.rec.notes[i][1]==key && mpu.rec.notes[i][0]==ch) mpu.rec.notes[i][1]=0xff;
+}
+
+/* ALL NOTES OFF on channel ch: NOTE OFF (9n kk 00) for each held note,
+   highest key first; nothing if no notes are held. */
+static void AllNotesOff(Bit8u ch, bool tohost)
+{
+	Bit8u i, best, msg[3];
+	for (;;) {
+		best=0xff;
+		for (i=0;i<MIDI_IN_NOTES;i++) {
+			if (mpu.rec.notes[i][1]==0xff || mpu.rec.notes[i][0]!=ch) continue;
+			if (best==0xff || mpu.rec.notes[i][1]>mpu.rec.notes[best][1]) best=i;
+		}
+		if (best==0xff) return;
+		if (tohost) {
+			msg[0]=0x90|ch; msg[1]=mpu.rec.notes[best][1]; msg[2]=0;
+			HostTiming();
+			HostVoice(msg,3);
+		}
+		mpu.rec.notes[best][1]=0xff;
+	}
+}
+
+/* HardMPU: A complete MIDI VOICE message from MIDI IN (sections 5.1, 5.5;
+   details checked against a real MPU-PC98) */
+static void MidiInVoice(Bit8u* msg, Bit8u len)
+{
+	Bit8u st=msg[0]&0xf0, ch=msg[0]&0x0f;
+	bool acceptable=(mpu.state.midi_mask&(1<<ch))!=0;
+	bool cc=(st==0xb0);
+	/* Control changes 7Ah-7Fh are MODE messages; 7Bh is ALL NOTES OFF */
+	bool mode=(cc && msg[1]>=0x7a);
+	bool allnotesoff=(cc && msg[1]==0x7b);
+	bool tohost=acceptable &&
+		(mpu.rec.state!=R_OFF || mpu.rec.data_in_stop);
+
+	/* MIDI THRU: $89 passes all channels. $88 stops the acceptable
+	   channels, and with $33 all channels. LOCAL CONTROL (7Ah) is never
+	   passed. */
+	if ((mpu.rec.thru || (!acceptable && !mpu.rec.all_thru_off)) &&
+		!(cc && msg[1]==0x7a)) ThruOut(msg,len);
+
+	/* MIDI IN TABLE */
+	if (st==0x90 && msg[2]) NoteOn(ch,msg[1]);
+	else if (st==0x80 || st==0x90) NoteOff(ch,msg[1]);
+	else if (allnotesoff) {AllNotesOff(ch,tohost);return;}
+
+	if (!acceptable) return;
+	/* Not sent to the host: MODE messages without $35; with BENDER : OFF
+	   ($86) after touch, pitch wheel and control changes other than
+	   64-95. */
+	if (mode) {
+		if (!mpu.rec.mode_mess) return;
+	} else if (!mpu.rec.bender) {
+		if (st==0xa0 || st==0xd0 || st==0xe0) return;
+		if (cc && (msg[1]<64 || msg[1]>95)) return;
+	}
+
+	if (!tohost) {
+		if (st==0xc0) mpu.rec.prog[ch]=msg[1];	/* PROGRAM CHANGE TABLE */
+		return;
+	}
+	HostTiming();
+	HostVoice(msg,len);
 }
 
 /* HardMPU: MIDI REAL TIME message from MIDI IN */
 static void MidiInRealtime(Bit8u val)
 {
 	if (val==0xfa || val==0xfb || val==0xfc) {
+		/* running status goes on after FF FA etc. (as a real MPU-PC98) */
 		if (mpu.rec.rt_to_host) {QueueRaw(MSG_MPU_SYSTEM);QueueRaw(val);}
 		if (mpu.rec.rt_affection) {
 			MIDI_RawOutByte(val);	/* passed through with REAL TIME AFFECTION */
 			if (val==0xfc) {
 				mpu.rec.midi_started=false;
+				if (mpu.rec.state==R_ON) {	/* stop recording: timing byte, DATA END */
+					QueueRaw(mpu.rec.counter);
+					QueueRaw(MSG_MPU_END);
+					mpu.rec.state=R_OFF;
+					mpu.rec.counter=0;
+					mpu.rec.host_status=0;
+					ClockUpdate();
+				}
 			} else {
 				mpu.rec.midi_started=true;
 				if (val==0xfa) mpu.rec.meas_counter=0;
@@ -975,7 +1063,7 @@ void MPU401_MidiIn(Bit8u val)
 	} else if (val==0xf0) {			/* EXCLUSIVE start */
 		mpu.in.sysex=true;
 		mpu.in.status=0;
-		if (mpu.rec.excl_to_host) {QueueRaw(MSG_MPU_SYSTEM);QueueRaw(0xf0);}
+		if (mpu.rec.excl_to_host) {QueueRaw(MSG_MPU_SYSTEM);QueueRaw(0xf0);mpu.rec.host_status=0;}
 		if (mpu.rec.excl_thru) MIDI_RawOutByte(0xf0);
 	} else if (val>=0x80) {			/* any other status */
 		if (mpu.in.sysex) {			/* EXCLUSIVE ends with F7h or any status */
@@ -1019,6 +1107,7 @@ void MPU401_MidiIn(Bit8u val)
 			mpu.in.pos=0;			/* keep running status */
 		} else {					/* SYSTEM COMMON */
 			if (mpu.rec.common_to_host) {
+				mpu.rec.host_status=0;
 				QueueRaw(MSG_MPU_SYSTEM);
 				for (i=0;i<mpu.in.len;i++) QueueRaw(msg[i]);
 			}

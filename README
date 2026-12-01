@@ -8,8 +8,8 @@ Features:
 - JTAG, ISP, and UART interfaces for user expansion
 
 Limitations:
-- Recording: no MIDI SYNC ($82), no FSK sync, no MIDI IN note table (ALL NOTES OFF from MIDI IN is not
-  turned into NOTE OFFs), and record data is sent without running status
+- Recording: no MIDI SYNC ($82), no FSK sync; the MIDI IN note table holds 32 notes; MIDI clocks are
+  not sent to MIDI OUT all the time as a real MPU-401 does
 - Requires an ISA slot in your computer
 
 This software is covered by the GPL. The circuit design is free for non-commercial use.
