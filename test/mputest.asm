@@ -18,6 +18,10 @@
 ;                              cases the first run left out)
 ;   MPUTEST X > RESULT.TXT     only T48: 200 EXCLUSIVEs to MIDI OUT, to see
 ;                              whether an F8 inside one loses it
+;   MPUTEST M                  play 64 wood block clicks on channel 10 at
+;                              tempo 120 through track 1 (intelligent mode
+;                              playback), for checking the tempo by ear or
+;                              with a recording: first to last click 31.5 s
 ;
 ; Delays use port 5Fh (about 0.6 us per write) and are only approximate;
 ; the timing bytes the MPU sends tell the real clock counts.
@@ -93,7 +97,11 @@ start:
 	jne	.notx
 	mov	byte [xonly],1
 	jmp	.arg
-.notx:	cmp	al,'P'
+.notx:	cmp	al,'M'
+	jne	.notm
+	mov	byte [mflag],1
+	jmp	.arg
+.notm:	cmp	al,'P'
 	jne	.arg
 	lodsb
 	cmp	al,'='
@@ -134,7 +142,10 @@ start:
 	call	puts
 	jmp	exit
 .ok:	call	clearbuf
-
+	cmp	byte [mflag],0
+	je	.nomusic
+	jmp	music
+.nomusic:
 	mov	si,script
 	cmp	byte [xonly],0
 	je	run
@@ -862,6 +873,130 @@ waitms:
 	pop	ax
 	ret
 
+; ---- M: play clicks through track 1 ----
+BEATS	equ	64
+
+music:
+	mov	dx,msg_music
+	call	puts
+	; GM SYSTEM ON, so that channel 10 is the drum part
+	mov	al,0DFh
+	call	cmd
+	mov	si,gm_on
+.gm:	lodsb
+	call	dat
+	cmp	al,0F7h
+	jne	.gm
+	mov	cx,300
+	call	waitms
+	mov	al,0E0h			; tempo 120
+	call	cmd
+	mov	al,120
+	call	dat
+	mov	al,0ECh			; active tracks: track 1
+	call	cmd
+	mov	al,1
+	call	dat
+	mov	al,0B8h			; clear play counters
+	call	cmd
+	mov	cx,20
+	call	waitms
+	call	clearbuf
+	mov	word [beat],0
+	mov	byte [phase],0
+	mov	al,0Ah			; MIDI START, start play
+	call	cmd
+.l:	call	rdbyte
+	jc	.tmo
+	cmp	al,0F0h			; track 1 data request
+	je	.req
+	cmp	al,0FCh			; ALL END
+	je	.done
+	jmp	.l
+.req:	mov	bx,[beat]
+	cmp	bx,BEATS
+	jae	.eot
+	cmp	byte [phase],0
+	jne	.off
+	xor	al,al			; NOTE ON: timing 0 for the first, then 110
+	or	bx,bx
+	jz	.t
+	mov	al,110
+.t:	call	dat
+	mov	al,99h
+	call	dat
+	call	clicknote
+	call	dat
+	mov	al,ah			; velocity
+	call	dat
+	mov	byte [phase],1
+	jmp	.l
+.off:	mov	al,10			; NOTE OFF 10 clocks later (120 per beat)
+	call	dat
+	mov	al,99h
+	call	dat
+	call	clicknote
+	call	dat
+	xor	al,al
+	call	dat
+	mov	byte [phase],0
+	inc	word [beat]
+	jmp	.l
+.eot:	xor	al,al			; end of track
+	call	dat
+	mov	al,0FCh
+	call	dat
+	jmp	.l
+.tmo:	mov	dx,msg_mtmo
+	call	puts
+	jmp	.stop
+.done:	mov	dx,msg_mdone
+	call	puts
+.stop:	mov	al,05h			; MIDI STOP, stop play
+	call	cmd
+	mov	cx,50
+	call	waitms
+	mov	al,0FFh
+	call	cmd
+	mov	cx,100
+	call	waitms
+	jmp	exit
+
+; clicknote: AL = key, AH = velocity for beat [beat]: high wood block
+; loud on the first beat of each bar of 4, low wood block otherwise
+clicknote:
+	test	byte [beat],3
+	jnz	.lo
+	mov	ax,7F4Ch		; AH = 127, AL = 76 high wood block
+	ret
+.lo:	mov	ax,644Dh		; AH = 100, AL = 77 low wood block
+	ret
+
+; rdbyte: wait up to about 5 s for a byte from the MPU; AL = byte, CF = 1
+; on time out
+rdbyte:
+	push	cx
+	push	dx
+	mov	dx,[statp]
+.o:	xor	cx,cx
+.w:	in	al,dx
+	test	al,DSR
+	jz	.got
+	out	5Fh,al
+	loop	.w
+	dec	byte [rdtry]
+	jnz	.o
+	mov	byte [rdtry],60
+	stc
+	jmp	.e
+.got:	mov	byte [rdtry],60
+	mov	dx,[datap]
+	in	al,dx
+	clc
+.e:	pop	dx
+	pop	cx
+	ret
+
 ; xflood: send 200 EXCLUSIVEs F0 7D 02 nn mm F7 (nn mm = number, low 7
 ; bits first) with $DF, about 2 ms apart, reading data meanwhile
 xflood:
@@ -1020,6 +1155,15 @@ msg_crlf db	13,10,'$'
 msg_full db	'FULL TEST (T1-T48)',13,10,'$'
 full	db	0
 xonly	db	0
+mflag	db	0
+phase	db	0
+rdtry	db	60
+beat	dw	0
+gm_on	db	0F0h,7Eh,7Fh,09h,01h,0F7h
+msg_music db	'M: 64 wood block clicks on channel 10 at tempo 120 (track 1).',13,10
+	db	'   First to last click should take 31.5 s (63 beats x 0.5 s).',13,10,'$'
+msg_mdone db	'   Done (ALL END from the MPU).',13,10,'$'
+msg_mtmo db	'   The MPU stopped asking for track data (time out).',13,10,'$'
 
 datap	dw	0E0D0h
 statp	dw	0E0D2h
