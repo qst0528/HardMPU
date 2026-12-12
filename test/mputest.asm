@@ -18,6 +18,21 @@
 ;                              cases the first run left out)
 ;   MPUTEST X > RESULT.TXT     only T48: 200 EXCLUSIVEs to MIDI OUT, to see
 ;                              whether an F8 inside one loses it
+;   MPUTEST I > INT.TXT        interrupt test: hooks IR3, IR5, IR6 and IR12
+;                              (J1: INT0, INT1, INT2, INT5), counts the
+;                              interrupts for 10 ACKs, then 20 s of UART
+;                              mode with a MIDI keyboard on MIDI IN (each
+;                              byte is echoed to MIDI OUT). An MPU whose
+;                              INT is not driven (HardMPU(98) v1.01 with
+;                              74LS241 as U4) gives no interrupts.
+;   MPUTEST R1                 reset test, step 1: put the MPU in UART mode
+;                              and leave it so. Then press the PC's reset
+;                              button, boot again and run MPUTEST R2.
+;   MPUTEST R2 > RESET.TXT     reset test, step 2: sends nothing first; plays
+;                              a note through the data port (sounds only in
+;                              UART mode) and listens 10 s to MIDI IN. Data
+;                              means the MPU was not reset by RESET0.
+;                              R2 must come last: MPUTEST P=C4 R2
 ;   MPUTEST M                  play 64 wood block clicks on channel 10 at
 ;                              tempo 120 through track 1 (intelligent mode
 ;                              playback), for checking the tempo by ear or
@@ -101,7 +116,19 @@ start:
 	jne	.notm
 	mov	byte [mflag],1
 	jmp	.arg
-.notm:	cmp	al,'P'
+.notm:	cmp	al,'I'
+	jne	.noti
+	mov	byte [iflag],1
+	jmp	.arg
+.noti:	cmp	al,'R'
+	jne	.notr
+	lodsb
+	cmp	al,'2'
+	jne	.r1
+	jmp	rtest2			; R2: before any command to the MPU
+.r1:	mov	byte [rflag],1
+	jmp	.arg
+.notr:	cmp	al,'P'
 	jne	.arg
 	lodsb
 	cmp	al,'='
@@ -142,7 +169,13 @@ start:
 	call	puts
 	jmp	exit
 .ok:	call	clearbuf
-	cmp	byte [mflag],0
+	cmp	byte [iflag],0
+	je	.noint
+	jmp	itest
+.noint:	cmp	byte [rflag],0
+	je	.norst
+	jmp	rtest1
+.norst:	cmp	byte [mflag],0
 	je	.nomusic
 	jmp	music
 .nomusic:
@@ -873,6 +906,520 @@ waitms:
 	pop	ax
 	ret
 
+; ==== I: interrupt test ====
+; The MPU's INT goes to one IR through J1 (IR3, IR5, IR6 or IR12). All four
+; are hooked and counted, so the jumper need not be given. The PICs are
+; edge triggered, so the handler reads every byte the MPU has.
+; A byte left unread for about 2 ms (no interrupt came) is read by polling
+; and counted apart.
+
+RMASK	equ	0FFh
+LATE	equ	1200		; poll loops (about 2 ms) before reading by polling
+
+itest:
+	mov	dx,msg_ihead
+	call	puts
+	call	ihook
+	mov	cx,50			; let an old latched request come and go
+	call	iwait
+	call	izero
+	; -- part 1: 10 resets, each answered by ACK FE --
+	mov	dx,msg_ipart1
+	call	puts
+	mov	cx,10
+.a:	push	cx
+	mov	al,0FFh
+	call	icmd
+	mov	cx,50
+	call	iwait
+	pop	cx
+	loop	.a
+	call	idrain
+	call	ireport
+	; -- part 2: UART mode, 20 s of MIDI IN, echoed to MIDI OUT --
+	mov	dx,msg_ipart2
+	call	puts
+	call	izero
+	mov	al,3Fh
+	call	icmd
+	mov	cx,50
+	call	iwait
+	call	idrain
+	mov	byte [echo],1
+	mov	word [logn],0
+	mov	cx,200			; 200 x 100 ms
+.u:	push	cx
+	mov	cx,100
+	call	iwait
+	mov	ah,06h			; key pressed? (no Ctrl-C check)
+	mov	dl,0FFh
+	int	21h
+	pop	cx
+	jnz	.ue
+	loop	.u
+.ue:	mov	byte [echo],0
+	mov	al,0FFh			; back to intelligent mode
+	call	icmd
+	mov	cx,50
+	call	iwait
+	call	idrain
+	call	ireport
+	mov	dx,msg_ilog
+	call	puts
+	mov	si,logb
+	mov	cx,[logn]
+	call	hexline
+	call	iunhook
+	mov	dx,msg_iend
+	call	puts
+	jmp	exit
+
+; ihook: hook INT 0Bh, 0Dh, 0Eh, 14h and Ctrl-C, unmask IR3/5/6/7, IR12
+ihook:
+	mov	ax,2523h		; Ctrl-C / STOP: ignore (DOS restores it)
+	mov	dx,iret0
+	int	21h
+	mov	si,ivecs
+	mov	di,iold
+	mov	cx,4
+.h:	push	cx
+	lodsb				; vector number
+	mov	[curir],al
+	mov	ah,35h
+	int	21h
+	mov	[di],bx
+	mov	[di+2],es
+	add	di,4
+	lodsw				; handler
+	mov	dx,ax
+	mov	al,[curir]
+	mov	ah,25h
+	int	21h
+	pop	cx
+	loop	.h
+	push	cs
+	pop	es
+	cli
+	in	al,02h
+	mov	[imr0],al
+	and	al,~(08h|20h|40h|80h)
+	out	02h,al
+	out	5Fh,al
+	in	al,0Ah
+	mov	[imr1],al
+	and	al,~10h
+	out	0Ah,al
+	sti
+	ret
+
+iunhook:
+	cli
+	mov	al,[imr0]
+	out	02h,al
+	out	5Fh,al
+	mov	al,[imr1]
+	out	0Ah,al
+	sti
+	mov	si,ivecs
+	mov	di,iold
+	mov	cx,4
+.u:	push	cx
+	lodsb
+	add	si,2
+	push	ds
+	mov	dx,[di]
+	mov	ds,[di+2]
+	mov	ah,25h
+	int	21h
+	pop	ds
+	add	di,4
+	pop	cx
+	loop	.u
+	ret
+
+iret0:	iret
+
+isr3:	push	ax
+	mov	al,0
+	jmp	short isr
+isr5:	push	ax
+	mov	al,1
+	jmp	short isr
+isr6:	push	ax
+	mov	al,2
+	jmp	short isr
+isr12:	push	ax
+	mov	al,3
+isr:	push	bx
+	push	cx
+	push	dx
+	push	ds
+	push	cs
+	pop	ds
+	mov	[curir],al
+	xor	bh,bh
+	mov	bl,al
+	shl	bx,1
+	inc	word [icnt+bx]
+	mov	cx,32
+.d:	mov	dx,[statp]
+	in	al,dx
+	test	al,DSR
+	jnz	.eoi
+	mov	dx,[datap]
+	in	al,dx
+	call	rput
+	inc	word [isrn]
+	loop	.d
+.eoi:	mov	al,20h
+	cmp	byte [curir],3
+	jne	.m
+	out	08h,al			; slave EOI
+	out	5Fh,al
+	mov	al,0Bh			; slave ISR still busy?
+	out	08h,al
+	out	5Fh,al
+	in	al,08h
+	test	al,al
+	jnz	.x
+	mov	al,20h
+.m:	out	00h,al			; master EOI
+.x:	pop	ds
+	pop	dx
+	pop	cx
+	pop	bx
+	pop	ax
+	iret
+
+; rput: AL into the ring (interrupts off or in the handler)
+rput:	push	bx
+	mov	bx,[rhead]
+	mov	[ring+bx],al
+	inc	bx
+	and	bx,RMASK
+	mov	[rhead],bx
+	pop	bx
+	ret
+
+izero:	cli
+	xor	ax,ax
+	mov	[icnt],ax
+	mov	[icnt+2],ax
+	mov	[icnt+4],ax
+	mov	[icnt+6],ax
+	mov	[isrn],ax
+	mov	[polln],ax
+	mov	[stale],ax
+	mov	ax,[rhead]
+	mov	[rtail],ax
+	sti
+	ret
+
+; lpoll: read a byte by polling only if it has waited about 2 ms
+lpoll:	push	ax
+	push	dx
+	cli
+	mov	dx,[statp]
+	in	al,dx
+	test	al,DSR
+	jnz	.no
+	inc	word [stale]
+	cmp	word [stale],LATE
+	jb	.e
+	mov	dx,[datap]
+	in	al,dx
+	call	rput
+	inc	word [polln]
+.no:	mov	word [stale],0
+.e:	sti
+	pop	dx
+	pop	ax
+	ret
+
+; rtake: bytes from the ring: log them, and echo to MIDI OUT if [echo]
+rtake:	push	ax
+	push	bx
+.t:	cli
+	mov	bx,[rtail]
+	cmp	bx,[rhead]
+	je	.e
+	mov	al,[ring+bx]
+	inc	bx
+	and	bx,RMASK
+	mov	[rtail],bx
+	sti
+	mov	bx,[logn]
+	cmp	bx,LOGMAX
+	jae	.nl
+	mov	[logb+bx],al
+	inc	word [logn]
+.nl:	cmp	byte [echo],0
+	je	.t
+	cmp	al,0FEh			; do not echo active sensing
+	je	.t
+	call	idat
+	jmp	.t
+.e:	sti
+	pop	bx
+	pop	ax
+	ret
+
+; iwait: wait about CX ms; late polling and taking from the ring
+iwait:	push	cx
+	jcxz	.e
+.o:	push	cx
+	mov	cx,600
+.i:	call	lpoll
+	out	5Fh,al
+	loop	.i
+	call	rtake
+	pop	cx
+	loop	.o
+.e:	pop	cx
+	ret
+
+; idrain: read what is left (by polling) and take it
+idrain:	push	cx
+	mov	cx,20
+	call	iwait
+	pop	cx
+	ret
+
+; iwr: wait until the MPU takes a byte (no reading here: the handler reads)
+iwr:	push	ax
+	push	cx
+	push	dx
+	xor	cx,cx
+.w:	mov	dx,[statp]
+	in	al,dx
+	test	al,DRR
+	jz	.go
+	call	lpoll
+	out	5Fh,al
+	loop	.w
+.go:	pop	dx
+	pop	cx
+	pop	ax
+	ret
+
+icmd:	call	iwr
+	push	dx
+	mov	dx,[statp]
+	out	dx,al
+	pop	dx
+	ret
+
+idat:	call	iwr
+	push	dx
+	mov	dx,[datap]
+	out	dx,al
+	pop	dx
+	ret
+
+ireport:
+	mov	si,irname
+	mov	bx,icnt
+	mov	cx,4
+.r:	mov	dx,si
+	call	puts
+	add	si,12
+	mov	ax,[bx]
+	call	putdec
+	add	bx,2
+	loop	.r
+	mov	dx,msg_crlf
+	call	puts
+	mov	dx,msg_isrn
+	call	puts
+	mov	ax,[isrn]
+	call	putdec
+	mov	dx,msg_polln
+	call	puts
+	mov	ax,[polln]
+	call	putdec
+	mov	dx,msg_crlf
+	call	puts
+	ret
+
+; hexline: CX bytes at SI in hex, 24 a line
+hexline:
+	jcxz	.n
+	xor	bx,bx
+.b:	lodsb
+	push	ax
+	mov	dl,' '
+	call	putc
+	pop	ax
+	call	puthex
+	inc	bx
+	cmp	bx,24
+	jb	.c
+	xor	bx,bx
+	mov	dx,msg_cont
+	call	puts
+.c:	loop	.b
+.n:	mov	dx,msg_crlf
+	jmp	puts
+
+; putdec: AX in decimal
+putdec:	push	ax
+	push	bx
+	push	cx
+	push	dx
+	mov	bx,10
+	xor	cx,cx
+.d:	xor	dx,dx
+	div	bx
+	push	dx
+	inc	cx
+	test	ax,ax
+	jnz	.d
+.p:	pop	dx
+	add	dl,'0'
+	call	putc
+	loop	.p
+	pop	dx
+	pop	cx
+	pop	bx
+	pop	ax
+	ret
+
+; ==== R1 / R2: is the MPU reset by the PC's reset (RESET0)? ====
+rtest1:
+	mov	al,3Fh			; UART mode, and leave it so
+	call	cmd
+	mov	cx,50
+	call	waitms
+	mov	dx,msg_r1
+	call	puts
+	call	clearbuf
+	mov	ax,4C00h		; no reset at the end
+	int	21h
+
+rtest2:
+	mov	dx,msg_r2
+	call	puts
+	mov	al,[datap+1]
+	call	puthex
+	mov	dx,msg_d0h
+	call	puts
+	mov	dx,msg_r2st		; status as found
+	call	puts
+	mov	dx,[statp]
+	in	al,dx
+	call	puthex
+	mov	dx,msg_crlf
+	call	puts
+	call	clearbuf
+	mov	cx,20
+	call	waitms
+	mov	dx,msg_r2old
+	call	show
+	mov	dx,msg_r2note		; a note: heard only in UART mode
+	call	puts
+	mov	si,rnote
+	mov	cx,3
+.n1:	lodsb
+	call	dat
+	loop	.n1
+	mov	cx,600
+	call	waitms
+	mov	cx,3
+.n2:	lodsb
+	call	dat
+	loop	.n2
+	call	clearbuf
+	mov	dx,msg_r2key
+	call	puts
+	mov	cx,100			; 100 x 100 ms
+.k:	push	cx
+	mov	cx,100
+	call	waitms
+	mov	ah,06h
+	mov	dl,0FFh
+	int	21h
+	pop	cx
+	jnz	.ke
+	loop	.k
+.ke:	; count the bytes that are not active sensing
+	xor	ax,ax
+	mov	si,buf
+	mov	cx,[bufn]
+	jcxz	.c2
+.c:	cmp	byte [si],0FEh
+	je	.c1
+	inc	ax
+.c1:	inc	si
+	loop	.c
+.c2:	push	ax
+	mov	dx,msg_r2in
+	call	show
+	pop	ax
+	mov	dx,msg_r2un
+	test	ax,ax
+	jnz	.v
+	mov	dx,msg_r2rs
+.v:	call	puts
+	mov	al,0FFh			; leave it in intelligent mode
+	call	cmd
+	mov	cx,50
+	call	waitms
+	mov	al,0FFh
+	call	cmd
+	mov	cx,100
+	call	waitms
+	jmp	exit
+
+rnote	db	90h,3Ch,64h,80h,3Ch,00h
+
+msg_ihead db	'I: interrupt test. IR3 = J1 INT0, IR5 = INT1, IR6 = INT2, IR12 = INT5.',13,10,'$'
+msg_ipart1 db	'Part 1: 10 x FFh (each answered by ACK FE)',13,10,'$'
+msg_ipart2 db	'Part 2: UART mode for 20 s (a key stops it). Play the MIDI keyboard;',13,10
+	db	'        each byte is echoed to MIDI OUT (FE is not echoed).',13,10,'$'
+msg_ilog db	'  First bytes from MIDI IN:$'
+msg_iend db	'(Interrupts working: the IR of J1 counts, polling 0.',13,10
+	db	' INT not driven: all IR 0, every byte read by polling.)',13,10,'$'
+irname	db	'  IR3:     $'
+	db	'  IR5:     $'
+	db	'  IR6:     $'
+	db	'  IR12:    $'
+msg_isrn db	'  Bytes read in the interrupt: $'
+msg_polln db	'   by polling (2 ms, no interrupt): $'
+msg_r1	db	'R1: the MPU is now in UART mode and is left so.',13,10
+	db	'    Press the reset button of the PC, boot again, then run MPUTEST R2.',13,10,'$'
+msg_r2	db	'MPUTEST 6 R2 - was the MPU reset by the reset button? MPU at $'
+msg_r2st db	'  Status before anything: $'
+msg_r2old db	'  Bytes waiting:$'
+msg_r2note db	'  Note C4 on channel 1 through the data port (heard only in UART mode).',13,10,'$'
+msg_r2key db	'  Play the MIDI keyboard for 10 s (a key stops it)...',13,10,'$'
+msg_r2in db	'  From MIDI IN:$'
+msg_r2un db	'  => MIDI data came: the MPU stayed in UART mode. It was NOT reset.',13,10,'$'
+msg_r2rs db	'  => No MIDI data: the MPU was reset (or the keyboard sent nothing).',13,10,'$'
+
+ivecs	db	0Bh
+	dw	isr3
+	db	0Dh
+	dw	isr5
+	db	0Eh
+	dw	isr6
+	db	14h
+	dw	isr12
+iold	dd	0,0,0,0
+imr0	db	0
+imr1	db	0
+curir	db	0
+echo	db	0
+icnt	dw	0,0,0,0
+isrn	dw	0
+polln	dw	0
+stale	dw	0
+rhead	dw	0
+rtail	dw	0
+LOGMAX	equ	96
+logn	dw	0
+logb	times LOGMAX db 0
+ring	times 256 db 0
+
 ; ---- M: play clicks through track 1 ----
 BEATS	equ	64
 
@@ -1144,7 +1691,7 @@ puthex:	push	ax
 .p:	mov	dl,al
 	jmp	putc
 
-msg_title db	'MPUTEST 5 - MPU-401 MIDI IN / recording test, MPU at $'
+msg_title db	'MPUTEST 6 - MPU-401 MIDI IN / recording test, MPU at $'
 msg_d0h	db	'D0h',13,10,'$'
 msg_d2h	db	'D2h: $'
 msg_scan db	'Status port of each address (MPU idle: 8xh-Bxh, bit 6 = 0)',13,10,'$'
@@ -1154,6 +1701,8 @@ msg_cont db	13,10,'        $'
 msg_crlf db	13,10,'$'
 msg_full db	'FULL TEST (T1-T48)',13,10,'$'
 full	db	0
+iflag	db	0
+rflag	db	0
 xonly	db	0
 mflag	db	0
 phase	db	0
