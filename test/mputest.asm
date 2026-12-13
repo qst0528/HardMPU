@@ -910,11 +910,11 @@ waitms:
 ; The MPU's INT goes to one IR through J1 (IR3, IR5, IR6 or IR12). All four
 ; are hooked and counted, so the jumper need not be given. The PICs are
 ; edge triggered, so the handler reads every byte the MPU has.
-; A byte left unread for about 2 ms (no interrupt came) is read by polling
-; and counted apart.
+; A byte left unread for about 0.3 ms (no interrupt came) is read by polling
+; and counted apart. Part 2 is timed by the DOS clock.
 
 RMASK	equ	0FFh
-LATE	equ	1200		; poll loops (about 2 ms) before reading by polling
+LATE	equ	200		; poll loops (about 0.3 ms) before reading by polling
 
 itest:
 	mov	dx,msg_ihead
@@ -947,16 +947,24 @@ itest:
 	call	idrain
 	mov	byte [echo],1
 	mov	word [logn],0
-	mov	cx,200			; 200 x 100 ms
-.u:	push	cx
-	mov	cx,100
+	mov	ah,2Ch			; DOS time: DH = seconds
+	int	21h
+	mov	[lastsec],dh
+	mov	byte [secs],0
+.u:	mov	cx,10
 	call	iwait
 	mov	ah,06h			; key pressed? (no Ctrl-C check)
 	mov	dl,0FFh
 	int	21h
-	pop	cx
 	jnz	.ue
-	loop	.u
+	mov	ah,2Ch
+	int	21h
+	cmp	dh,[lastsec]
+	je	.u
+	mov	[lastsec],dh
+	inc	byte [secs]
+	cmp	byte [secs],20
+	jb	.u
 .ue:	mov	byte [echo],0
 	mov	al,0FFh			; back to intelligent mode
 	call	icmd
@@ -1156,6 +1164,8 @@ rtake:	push	ax
 .nl:	cmp	byte [echo],0
 	je	.t
 	cmp	al,0FEh			; do not echo active sensing
+	je	.t
+	cmp	al,0F8h			; nor timing clock
 	je	.t
 	call	idat
 	jmp	.t
@@ -1375,7 +1385,7 @@ rnote	db	90h,3Ch,64h,80h,3Ch,00h
 msg_ihead db	'I: interrupt test. IR3 = J1 INT0, IR5 = INT1, IR6 = INT2, IR12 = INT5.',13,10,'$'
 msg_ipart1 db	'Part 1: 10 x FFh (each answered by ACK FE)',13,10,'$'
 msg_ipart2 db	'Part 2: UART mode for 20 s (a key stops it). Play the MIDI keyboard;',13,10
-	db	'        each byte is echoed to MIDI OUT (FE is not echoed).',13,10,'$'
+	db	'        each byte is echoed to MIDI OUT (not FE, F8).',13,10,'$'
 msg_ilog db	'  First bytes from MIDI IN:$'
 msg_iend db	'(Interrupts working: the IR of J1 counts, polling 0.',13,10
 	db	' INT not driven: all IR 0, every byte read by polling.)',13,10,'$'
@@ -1384,7 +1394,7 @@ irname	db	'  IR3:     $'
 	db	'  IR6:     $'
 	db	'  IR12:    $'
 msg_isrn db	'  Bytes read in the interrupt: $'
-msg_polln db	'   by polling (2 ms, no interrupt): $'
+msg_polln db	'   by polling (no interrupt): $'
 msg_r1	db	'R1: the MPU is now in UART mode and is left so.',13,10
 	db	'    Press the reset button of the PC, boot again, then run MPUTEST R2.',13,10,'$'
 msg_r2	db	'MPUTEST 6 R2 - was the MPU reset by the reset button? MPU at $'
@@ -1409,6 +1419,8 @@ imr0	db	0
 imr1	db	0
 curir	db	0
 echo	db	0
+lastsec	db	0
+secs	db	0
 icnt	dw	0,0,0,0
 isrn	dw	0
 polln	dw	0
