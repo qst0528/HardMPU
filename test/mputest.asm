@@ -1341,16 +1341,24 @@ rtest2:
 	call	clearbuf
 	mov	dx,msg_r2key
 	call	puts
-	mov	cx,100			; 100 x 100 ms
-.k:	push	cx
-	mov	cx,100
+	mov	ah,2Ch			; 10 s by the DOS clock
+	int	21h
+	mov	[lastsec],dh
+	mov	byte [secs],0
+.k:	mov	cx,10
 	call	waitms
 	mov	ah,06h
 	mov	dl,0FFh
 	int	21h
-	pop	cx
 	jnz	.ke
-	loop	.k
+	mov	ah,2Ch
+	int	21h
+	cmp	dh,[lastsec]
+	je	.k
+	mov	[lastsec],dh
+	inc	byte [secs]
+	cmp	byte [secs],10
+	jb	.k
 .ke:	; count the bytes that are not active sensing
 	xor	ax,ax
 	mov	si,buf
