@@ -33,6 +33,10 @@
 ;                              UART mode) and listens 10 s to MIDI IN. Data
 ;                              means the MPU was not reset by RESET0.
 ;                              R2 must come last: MPUTEST P=C4 R2
+;   MPUTEST L                  read the status port (xxD2h) over and over,
+;                              writing nothing, until a key: #COMR pulses
+;                              all the time, for a tester or logic probe.
+;                              Shows the value read when it changes.
 ;   MPUTEST M                  play 64 wood block clicks on channel 10 at
 ;                              tempo 120 through track 1 (intelligent mode
 ;                              playback), for checking the tempo by ear or
@@ -120,7 +124,10 @@ start:
 	jne	.noti
 	mov	byte [iflag],1
 	jmp	.arg
-.noti:	cmp	al,'R'
+.noti:	cmp	al,'L'
+	jne	.notl
+	jmp	lread			; L: before any command to the MPU
+.notl:	cmp	al,'R'
 	jne	.notr
 	lodsb
 	cmp	al,'2'
@@ -1306,6 +1313,32 @@ rtest1:
 	mov	ax,4C00h		; no reset at the end
 	int	21h
 
+; ---- L: read the status port in a loop (writes nothing) ----
+lread:	mov	dx,msg_l
+	call	puts
+	mov	byte [lastv],0
+.o:	mov	cx,0
+.i:	mov	dx,[statp]
+	in	al,dx
+	cmp	al,[lastv]
+	je	.s
+	mov	[lastv],al
+	push	ax
+	push	cx
+	mov	dl,' '
+	call	putc
+	call	puthex
+	pop	cx
+	pop	ax
+.s:	loop	.i
+	mov	ah,06h
+	mov	dl,0FFh
+	int	21h
+	jz	.o
+	mov	dx,msg_crlf
+	call	puts
+	jmp	exit
+
 rtest2:
 	mov	dx,msg_r2
 	call	puts
@@ -1388,6 +1421,8 @@ rtest2:
 	call	waitms
 	jmp	exit
 
+msg_l	db	'L: reading the status port E0D2h (or P=) until a key. Values when they change:',13,10,'$'
+lastv	db	0
 rnote	db	90h,3Ch,64h,80h,3Ch,00h
 
 msg_ihead db	'I: interrupt test. IR3 = J1 INT0, IR5 = INT1, IR6 = INT2, IR12 = INT5.',13,10,'$'
